@@ -11,8 +11,6 @@ import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
 import { User } from 'firebase/auth';
 import { AppRole } from '../types';
 
-import { verifyMedicalLicense } from '../services/aiService';
-
 const DustBackground = () => {
   const [isClient, setIsClient] = useState(false);
   useEffect(() => {
@@ -112,41 +110,28 @@ export function AuthView({ user, onSetupComplete }: AuthViewProps) {
     setLoading(true);
     setError(null);
 
-    // Verify License/Key during signup
-    if (isSignUp && (selectedRole === 'Doctor' || selectedRole === 'NGO')) {
-      try {
-        const isValid = await verifyMedicalLicense(accessKey);
-        if (!isValid) {
-          setError(`Invalid ${selectedRole} Credentials. Verification failed.`);
-          setLoading(false);
-          return;
-        }
-      } catch (err) {
-        console.error("Verification error", err);
-        setError("Error verifying credentials. Please try again.");
-        setLoading(false);
-        return;
-      }
-    }
-
     try {
       if (isSignUp) {
         const res = await createUserWithEmailAndPassword(auth, email, password);
-        await setDoc(doc(db, 'users', res.user.uid), {
-          role: selectedRole,
-          accessKey: accessKey || null,
-          fullName,
-          phone,
-          address,
-          birthdate,
-          createdAt: Date.now()
-        });
+        try {
+          await setDoc(doc(db, 'users', res.user.uid), {
+            role: selectedRole,
+            verified: false,
+            accessKey: accessKey || null,
+            fullName,
+            phone,
+            address,
+            birthdate,
+            createdAt: Date.now()
+          });
+        } catch (dbErr) {
+          handleFirestoreError(dbErr, OperationType.WRITE, 'users');
+        }
       } else {
         await signInWithEmailAndPassword(auth, email, password);
       }
     } catch (err: any) {
       console.error("Email Auth failed:", err);
-      handleFirestoreError(err, OperationType.WRITE, 'users');
       if (err.code === 'auth/email-already-in-use') {
         setError("Email already in use. Try logging in.");
       } else if (err.code === 'auth/wrong-password' || err.code === 'auth/user-not-found') {
@@ -180,26 +165,10 @@ export function AuthView({ user, onSetupComplete }: AuthViewProps) {
     setLoading(true);
     setError(null);
 
-    // Verify License/Key
-    if (selectedRole === 'Doctor' || selectedRole === 'NGO') {
-      try {
-        const isValid = await verifyMedicalLicense(accessKey);
-        if (!isValid) {
-          setError(`Invalid ${selectedRole} Credentials. Verification failed.`);
-          setLoading(false);
-          return;
-        }
-      } catch (err) {
-        console.error("Verification error", err);
-        setError("Error verifying credentials. Please try again.");
-        setLoading(false);
-        return;
-      }
-    }
-
     try {
       await setDoc(doc(db, 'users', user.uid), {
         role: selectedRole,
+        verified: false,
         accessKey: accessKey || null,
         fullName,
         phone,
@@ -299,15 +268,20 @@ export function AuthView({ user, onSetupComplete }: AuthViewProps) {
               </div>
 
               {(selectedRole === 'Doctor' || selectedRole === 'NGO') && (
-                <motion.div initial={{ opacity: 0, y: -10 }} animate={{ opacity: 1, y: 0 }} className="relative mb-4">
-                  <Key className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-accent" />
-                  <input 
-                    type="text" 
-                    placeholder={selectedRole === 'Doctor' ? "Medical License Number" : "NGO Authorization Key"}
-                    className="glass-input pl-12 border-accent/30"
-                    value={accessKey}
-                    onChange={(e) => setAccessKey(e.target.value)}
-                  />
+                <motion.div initial={{ opacity: 0, y: -10 }} animate={{ opacity: 1, y: 0 }} className="space-y-2 mb-4">
+                  <div className="relative">
+                    <Key className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-accent" />
+                    <input 
+                      type="text" 
+                      placeholder={selectedRole === 'Doctor' ? "Medical License Number" : "NGO Authorization Key"}
+                      className="glass-input pl-12 border-accent/30"
+                      value={accessKey}
+                      onChange={(e) => setAccessKey(e.target.value)}
+                    />
+                  </div>
+                  <p className="text-[11px] text-amber-600 dark:text-amber-400 px-1">
+                    Pending admin verification: an administrator will review your credentials before unlocking {selectedRole} privileges.
+                  </p>
                 </motion.div>
               )}
 
@@ -416,15 +390,20 @@ export function AuthView({ user, onSetupComplete }: AuthViewProps) {
                       </div>
 
                       {(selectedRole === 'Doctor' || selectedRole === 'NGO') && (
-                        <motion.div initial={{ opacity: 0, y: -10 }} animate={{ opacity: 1, y: 0 }} className="relative mb-4">
-                          <Key className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-accent" />
-                          <input 
-                            type="text" 
-                            placeholder={selectedRole === 'Doctor' ? "Medical License Number" : "NGO Authorization Key"}
-                            className="glass-input pl-12 border-accent/30"
-                            value={accessKey}
-                            onChange={(e) => setAccessKey(e.target.value)}
-                          />
+                        <motion.div initial={{ opacity: 0, y: -10 }} animate={{ opacity: 1, y: 0 }} className="space-y-2 mb-4">
+                          <div className="relative">
+                            <Key className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-accent" />
+                            <input 
+                              type="text" 
+                              placeholder={selectedRole === 'Doctor' ? "Medical License Number" : "NGO Authorization Key"}
+                              className="glass-input pl-12 border-accent/30"
+                              value={accessKey}
+                              onChange={(e) => setAccessKey(e.target.value)}
+                            />
+                          </div>
+                          <p className="text-[11px] text-amber-600 dark:text-amber-400 px-1">
+                            Pending admin verification: an administrator will review your credentials before unlocking {selectedRole} privileges.
+                          </p>
                         </motion.div>
                       )}
                     </motion.div>

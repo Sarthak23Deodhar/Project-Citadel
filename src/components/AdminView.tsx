@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { NeuCard } from './NeuCard';
 import { ShieldAlert, Users, Activity, Settings, Database, ServerCrash, AlertTriangle, AlertCircle, Info, Send, CheckCircle2, Megaphone, Plus, Save } from 'lucide-react';
 import { db, auth } from '../lib/firebase';
-import { collection, query, where, onSnapshot, orderBy, setDoc, doc, deleteDoc } from 'firebase/firestore';
+import { collection, query, where, onSnapshot, orderBy, setDoc, updateDoc, doc, deleteDoc } from 'firebase/firestore';
 import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
 import { NeuButton } from './NeuButton';
 import { MapView } from './MapView';
@@ -20,6 +20,8 @@ export function AdminView() {
   const [activeBroadcasts, setActiveBroadcasts] = useState<any[]>([]);
   const [dbStatus, setDbStatus] = useState<'online' | 'offline'>('online');
   const [totalUsersCount, setTotalUsersCount] = useState(0);
+  const [responderUsers, setResponderUsers] = useState<any[]>([]);
+  const [verifyingUserId, setVerifyingUserId] = useState<string | null>(null);
 
   // Broadcast Composer States
   const [customTemplates, setCustomTemplates] = useState<any[]>([]);
@@ -57,9 +59,18 @@ export function AdminView() {
       }
     }
 
-    // Listen to users count
+    // Listen to users count and responder verification queue
     const unsubUsers = onSnapshot(collection(db, 'users'), (snapshot) => {
       setTotalUsersCount(snapshot.size);
+      const responders: any[] = [];
+      snapshot.forEach((docSnap) => {
+        const data = docSnap.data();
+        if (data.role === 'Doctor' || data.role === 'NGO') {
+          responders.push({ id: docSnap.id, ...data });
+        }
+      });
+      responders.sort((a, b) => Number(a.verified === true) - Number(b.verified === true));
+      setResponderUsers(responders);
     }, (error) => {
       console.error(error);
       setDbStatus('offline');
@@ -233,6 +244,18 @@ export function AdminView() {
     } catch (err) {
       console.error(err);
       handleFirestoreError(err, OperationType.WRITE, `triage_records/${incidentId}`);
+    }
+  };
+
+  const handleSetUserVerified = async (userId: string, verified: boolean) => {
+    setVerifyingUserId(userId);
+    try {
+      await updateDoc(doc(db, 'users', userId), { verified });
+    } catch (err) {
+      console.error(err);
+      handleFirestoreError(err, OperationType.UPDATE, `users/${userId}`);
+    } finally {
+      setVerifyingUserId(null);
     }
   };
 
@@ -659,6 +682,55 @@ export function AdminView() {
           </NeuCard>
         </div>
       </div>
+
+      <NeuCard className="p-6 mt-6">
+        <h3 className="text-lg font-bold text-text mb-4 flex items-center gap-2 border-b border-text-muted/20 pb-2">
+          <Users className="w-5 h-5 text-accent" />
+          Responder Verification
+        </h3>
+        {responderUsers.length === 0 ? (
+          <p className="text-sm text-text-muted italic">No Doctor or NGO accounts registered yet.</p>
+        ) : (
+          <div className="space-y-3">
+            {responderUsers.map((u) => {
+              const verified = u.verified === true;
+              return (
+                <div key={u.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3 rounded-lg border bg-surface border-border">
+                  <div>
+                    <p className="text-sm font-bold text-text">
+                      {u.fullName || 'Unnamed User'}{' '}
+                      <span className="text-xs font-mono text-text-muted">({u.role})</span>
+                    </p>
+                    <p className="text-xs text-text-muted font-mono">
+                      Credential: {u.accessKey || 'None provided'}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className={`text-[10px] font-bold uppercase tracking-wider px-2 py-1 rounded border ${
+                      verified
+                        ? 'bg-emerald-500/10 text-emerald-500 border-emerald-500/20'
+                        : 'bg-amber-500/10 text-amber-500 border-amber-500/20'
+                    }`}>
+                      {verified ? 'Verified' : 'Pending'}
+                    </span>
+                    <button
+                      onClick={() => handleSetUserVerified(u.id, !verified)}
+                      disabled={verifyingUserId === u.id}
+                      className={`text-xs font-bold px-3 py-1 rounded border transition-colors disabled:opacity-50 ${
+                        verified
+                          ? 'bg-red-500/10 text-red-500 border-red-500/20 hover:bg-red-500/20'
+                          : 'bg-emerald-500/10 text-emerald-500 border-emerald-500/20 hover:bg-emerald-500/20'
+                      }`}
+                    >
+                      {verifyingUserId === u.id ? 'Saving...' : verified ? 'Revoke' : 'Verify'}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </NeuCard>
 
       <NeuCard className="p-6 mt-6">
         <h3 className="text-lg font-bold text-text mb-4 flex items-center gap-2 border-b border-text-muted/20 pb-2">

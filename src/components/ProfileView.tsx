@@ -187,7 +187,9 @@ export function ProfileView() {
           <div className="flex justify-center md:justify-start">
             <div className="inline-flex px-3 py-1 bg-accent/10 border border-accent/30 rounded-full text-accent text-[10px] uppercase tracking-widest font-bold items-center gap-2">
               <ShieldCheck className="w-3 h-3" />
-              {userData?.role || 'Verified'} Status
+              {userData?.role === 'Doctor' || userData?.role === 'NGO'
+                ? `${userData.role} (${userData.verified === true ? 'Verified' : 'Pending Verification'})`
+                : userData?.role || 'Citizen'}
             </div>
           </div>
         </div>

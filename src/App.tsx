@@ -35,6 +35,8 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [needsSetup, setNeedsSetup] = useState(false);
   const [userRole, setUserRole] = useState<AppRole>('Citizen');
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [isVerified, setIsVerified] = useState(false);
   const [currentView, setCurrentView] = useState<AppRole | 'Profile'>('Citizen');
   const [isDarkMode, setIsDarkMode] = useState(false);
   const [activeBroadcast, setActiveBroadcast] = useState<EmergencyBroadcast | null>(null);
@@ -73,7 +75,7 @@ export default function App() {
           const newLoc = { lat: pos.coords.latitude, lng: pos.coords.longitude };
           setUserLocation(newLoc);
           
-          if (userRole === 'Doctor' || userRole === 'NGO' || userRole === 'Admin') {
+          if (isAdmin || ((userRole === 'Doctor' || userRole === 'NGO') && isVerified)) {
             setDoc(doc(db, 'responder_locations', user.uid), {
               location: newLoc,
               role: userRole,
@@ -89,7 +91,7 @@ export default function App() {
       
       return () => navigator.geolocation.clearWatch(watchId);
     }
-  }, [user, userRole]);
+  }, [user, userRole, isAdmin, isVerified]);
 
   useEffect(() => {
     if (!user) return;
@@ -131,17 +133,26 @@ export default function App() {
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
       if (currentUser) {
-        if (currentUser.email === 'sarthakdeodhar23@gmail.com') {
-          // Force Admin role for this user
+        let hasAdminClaim = false;
+        try {
+          const tokenResult = await currentUser.getIdTokenResult();
+          hasAdminClaim = tokenResult.claims.admin === true;
+        } catch (e) {
+          console.error("Error reading auth token claims:", e);
+        }
+
+        if (hasAdminClaim) {
+          setIsAdmin(true);
+          setIsVerified(true);
           setUserRole('Admin');
           setCurrentView('Admin');
           setNeedsSetup(false);
-          // Ensure they have a user document so they count towards total users
           try {
             const userDoc = await getDoc(doc(db, 'users', currentUser.uid));
-            if (!userDoc.exists() || userDoc.data()?.role !== 'Admin') {
+            if (!userDoc.exists() || userDoc.data()?.role !== 'Admin' || userDoc.data()?.verified !== true) {
               await setDoc(doc(db, 'users', currentUser.uid), {
                 role: 'Admin',
+                verified: true,
                 createdAt: userDoc.exists() ? userDoc.data().createdAt : Date.now()
               }, { merge: true });
             }
@@ -150,15 +161,19 @@ export default function App() {
             handleFirestoreError(e, OperationType.GET, 'users');
           }
         } else {
-          // Fetch user role for regular users
+          setIsAdmin(false);
           try {
             const userDoc = await getDoc(doc(db, 'users', currentUser.uid));
             if (userDoc.exists() && userDoc.data().role) {
-              const role = userDoc.data().role as AppRole;
-              setUserRole(role);
-              setCurrentView(role);
+              const data = userDoc.data();
+              const storedRole = data.role as AppRole;
+              const effectiveRole: AppRole = storedRole === 'Admin' ? 'Citizen' : storedRole;
+              setUserRole(effectiveRole);
+              setIsVerified(data.verified === true);
+              setCurrentView(effectiveRole);
               setNeedsSetup(false);
             } else {
+              setIsVerified(false);
               setNeedsSetup(true);
             }
           } catch (e) {
@@ -167,7 +182,9 @@ export default function App() {
           }
         }
       } else {
-         setNeedsSetup(false);
+        setIsAdmin(false);
+        setIsVerified(false);
+        setNeedsSetup(false);
       }
       setUser(currentUser);
       setLoading(false);
@@ -186,7 +203,7 @@ export default function App() {
     const unsubscribe = onSnapshot(q, (snapshot) => {
       snapshot.docChanges().forEach((change) => {
         if (change.type === 'added') {
-          const broadcast = change.doc.data() as EmergencyBroadcast;
+          const broadcast = { ...change.doc.data(), id: change.doc.id } as EmergencyBroadcast;
           // Show only if it's recent (e.g., last 1 hour)
           if (Date.now() - broadcast.timestamp < 1000 * 60 * 60) {
             
@@ -232,6 +249,7 @@ export default function App() {
         </div>
         <AuthView user={user} onSetupComplete={(role) => {
           setUserRole(role);
+          setIsVerified(false);
           setCurrentView(role);
           setNeedsSetup(false);
         }} />
@@ -291,10 +309,15 @@ export default function App() {
         </div>
 
         <main className="mt-4">
+          {!isAdmin && !isVerified && (userRole === 'Doctor' || userRole === 'NGO') && (
+            <div className="mb-4 p-3 rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400 text-xs font-medium">
+              Your {userRole} account is pending admin verification. Privileged dispatch, broadcast, and resource controls are restricted until an administrator verifies your account.
+            </div>
+          )}
           {currentView === 'Citizen' && <CitizenView onTriageComplete={handleTriageComplete} />}
           {currentView === 'Doctor' && <DoctorView patients={patients} />}
           {currentView === 'NGO' && <NGOView />}
-          {currentView === 'Admin' && <AdminView />}
+          {currentView === 'Admin' && isAdmin && <AdminView />}
           {currentView === 'Profile' && <ProfileView />}
         </main>
       </div>
@@ -348,7 +371,7 @@ export default function App() {
                 )}
               </div>
               
-              {userRole !== 'Citizen' && (
+              {(isAdmin || ((userRole === 'Doctor' || userRole === 'NGO') && isVerified)) && (
                 <div className="flex gap-2 mt-3 pt-3 border-t border-white/20">
                   {user && activeBroadcast.acceptedBy?.includes(user.uid) ? (
                     <button 
