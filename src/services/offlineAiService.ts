@@ -4,8 +4,8 @@ import { TriageResult } from "./aiService";
 let engine: MLCEngine | null = null;
 let isInitializing = false;
 
-// We use Gemma-2B IT as requested
-const MODEL_ID = "gemma-2b-it-q4f32_1-MLC"; // Try smaller model for speed
+// Quantized Gemma-2B model for in-browser WebGPU inference
+const MODEL_ID = "gemma-2b-it-q4f32_1-MLC";
 
 export async function initOfflineModel(onProgress: (info: {text: string, progress: number}) => void): Promise<void> {
   if (engine) return;
