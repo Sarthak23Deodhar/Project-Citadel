@@ -5,7 +5,6 @@ import { NeuButton } from './NeuButton';
 import { Navigation, Clock, User, ShieldCheck, Loader2, MapPin, Activity, X, Camera } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import Markdown from 'react-markdown';
-import { verifyMedicalLicense } from '../services/aiService';
 import { GPSTracker } from './GPSTracker';
 import { MapView } from './MapView';
 

@@ -11,40 +11,81 @@ service cloud.firestore {
     function isSignedIn() {
       return request.auth != null;
     }
-    
+
     function isOwner(userId) {
       return isSignedIn() && request.auth.uid == userId;
     }
-    
+
+    function isAdmin() {
+      return request.auth != null && request.auth.token.admin == true;
+    }
+
+    function userDocExists() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
     function getUserData() {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
 
+    function isVerifiedDoctor() {
+      return userDocExists()
+        && getUserData().role == 'Doctor'
+        && getUserData().verified == true;
+    }
+
+    function isVerifiedNGO() {
+      return userDocExists()
+        && getUserData().role == 'NGO'
+        && getUserData().verified == true;
+    }
+
+    function isSelfAcceptToggleOnly() {
+      let before = resource.data.get('acceptedBy', []);
+      let after = request.resource.data.get('acceptedBy', []);
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['acceptedBy'])
+        && after is list
+        && after.toSet().difference(before.toSet()).hasOnly([request.auth.uid])
+        && before.toSet().difference(after.toSet()).hasOnly([request.auth.uid]);
+    }
+
     match /users/{userId} {
-      allow read: if isSignedIn();
-      allow write: if isOwner(userId);
+      allow read: if isOwner(userId) || isAdmin();
+      allow create: if isAdmin() || (
+        isOwner(userId)
+        && request.resource.data.role in ['Citizen', 'Doctor', 'NGO']
+        && request.resource.data.verified == false
+      );
+      allow update: if isAdmin() || (
+        isOwner(userId)
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'verified'])
+      );
+      allow delete: if isAdmin();
     }
 
     match /triage_records/{docId} {
       allow read: if isSignedIn();
       allow create: if isSignedIn();
-      allow update, delete: if isSignedIn() && (getUserData().role in ['Admin', 'Doctor']);
+      allow update, delete: if isAdmin() || isVerifiedDoctor();
     }
 
     match /broadcasts/{docId} {
       allow read: if isSignedIn();
       allow create: if isSignedIn();
-      allow update, delete: if isSignedIn() && (getUserData().role in ['Admin', 'NGO']);
+      allow update: if isAdmin()
+        || isVerifiedNGO()
+        || (isVerifiedDoctor() && isSelfAcceptToggleOnly());
+      allow delete: if isAdmin() || isVerifiedNGO();
     }
-    
+
     match /resources/{docId} {
       allow read: if isSignedIn();
-      allow write: if isSignedIn() && (getUserData().role in ['Admin', 'NGO']);
+      allow write: if isAdmin() || isVerifiedNGO();
     }
 
     match /responder_locations/{userId} {
       allow read: if isSignedIn();
-      allow write: if isOwner(userId);
+      allow write: if isOwner(userId) && (isAdmin() || isVerifiedDoctor() || isVerifiedNGO());
     }
   }
 }
