@@ -4,6 +4,8 @@ import type {
   PatientRecord,
   TriageStrictness,
 } from '../types';
+import { auth } from '../lib/firebase';
+import { getLanguageSpec, getPreferredLanguage } from '../lib/firstAidManual';
 import {
   evaluateProtocolTriage,
   type TriageResult,
@@ -112,18 +114,34 @@ export function getActiveEngineSummary(): {
   return { source: 'cloud-gemini', label: 'Auto · Gemini / Edge', isLocal: false };
 }
 
+async function getOptionalAuthHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  try {
+    if (auth.currentUser) {
+      const token = await auth.currentUser.getIdToken();
+      if (token) headers.Authorization = `Bearer ${token}`;
+    }
+  } catch {
+    // gracefully omit token if offline / unavailable
+  }
+  return headers;
+}
+
 export async function processTriage(
   symptoms: string,
   mediaBase64?: string,
   mediaMimeType?: string,
   strictness: TriageStrictness = 'Standard'
 ): Promise<TriageResult> {
+  const headers = await getOptionalAuthHeaders();
+  const language = getPreferredLanguage();
   const response = await fetch('/api/triage', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify({
       symptoms,
       strictness,
+      language,
       ...(mediaBase64 && mediaMimeType ? { mediaBase64, mediaMimeType } : {}),
     }),
   });
@@ -249,8 +267,9 @@ export async function processSupportChat(
   const snap = getOfflineEngineSnapshot();
   const online = typeof navigator !== 'undefined' ? navigator.onLine : true;
 
+  const langDirective = getLanguageSpec(getPreferredLanguage()).aiDirective;
   const toOpenAIMessages = () => [
-    { role: 'system' as const, content: SUPPORT_SYSTEM_PROMPT },
+    { role: 'system' as const, content: `${SUPPORT_SYSTEM_PROMPT}\n${langDirective}` },
     ...history.slice(-10).map((h) => ({
       role: (h.role === 'model' ? 'assistant' : 'user') as 'user' | 'assistant',
       content: h.content,
@@ -292,10 +311,12 @@ export async function processSupportChat(
   const tryCloud = async (): Promise<SupportChatReply | null> => {
     if (!online) return null;
     try {
+      const headers = await getOptionalAuthHeaders();
+      const language = getPreferredLanguage();
       const response = await fetch('/api/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message, history }),
+        headers,
+        body: JSON.stringify({ message, history, language }),
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const data = (await response.json()) as { reply?: string; modelLabel?: string };

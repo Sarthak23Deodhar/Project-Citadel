@@ -14,8 +14,12 @@ import { ProfileView } from '@/src/components/ProfileView';
 import { AdminView } from '@/src/components/AdminView';
 import { SupportChatbot } from '@/src/components/SupportChatbot';
 import { AIEngineModal } from '@/src/components/AIEngineModal';
+import { EmergencyToolkitModal } from '@/src/components/EmergencyToolkitModal';
+import { SecurityModal } from '@/src/components/SecurityModal';
+import { VaultLockScreen } from '@/src/components/VaultLockScreen';
 import { ToastRegion } from '@/src/components/ToastRegion';
 import { NeuButton } from '@/src/components/NeuButton';
+import { getVaultStatus } from '@/src/lib/cryptoVault';
 import { auth, db } from '@/src/lib/firebase';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
@@ -61,6 +65,9 @@ import {
   Cpu,
   WifiOff,
   Radio,
+  HeartPulse,
+  Lock,
+  BatteryCharging,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 
@@ -87,6 +94,11 @@ export default function App() {
   const [userLocation, setUserLocation] = useState<{ lat: number; lng: number } | null>(null);
   const [isOffline, setIsOffline] = useState(!navigator.onLine);
   const [aiModalOpen, setAiModalOpen] = useState(false);
+  const [toolkitOpen, setToolkitOpen] = useState(false);
+  const [securityOpen, setSecurityOpen] = useState(false);
+  const [vaultLocked, setVaultLocked] = useState(() => getVaultStatus().locked);
+  const [batterySaver, setBatterySaver] = useState(false);
+  const [batteryLevel, setBatteryLevel] = useState<number | null>(null);
   const [engineSummary, setEngineSummary] = useState(() => getActiveEngineSummary());
   const [sandbox, setSandbox] = useState<SandboxState>(() => getSandboxState());
 
@@ -168,7 +180,50 @@ export default function App() {
     else root.classList.add('theme-citizen');
   }, [currentView, effectiveRole]);
 
-  // Geolocation watcher
+  useEffect(() => {
+    document.documentElement.dataset.powerSave = batterySaver ? 'true' : 'false';
+  }, [batterySaver]);
+
+  // Monitor battery level via Battery Status API (when supported) and suggest power-save <20%
+  useEffect(() => {
+    const nav = navigator as unknown as {
+      getBattery?: () => Promise<{
+        level: number;
+        charging: boolean;
+        addEventListener: (ev: string, fn: () => void) => void;
+        removeEventListener: (ev: string, fn: () => void) => void;
+      }>;
+    };
+    if (!nav.getBattery) return;
+
+    let batteryObj: Awaited<ReturnType<NonNullable<typeof nav.getBattery>>> | null = null;
+    const handleBatteryChange = () => {
+      if (!batteryObj) return;
+      setBatteryLevel(batteryObj.level);
+      if (batteryObj.level <= 0.2 && !batteryObj.charging) {
+        setBatterySaver(true);
+      }
+    };
+
+    nav
+      .getBattery()
+      .then((b) => {
+        batteryObj = b;
+        handleBatteryChange();
+        b.addEventListener('levelchange', handleBatteryChange);
+        b.addEventListener('chargingchange', handleBatteryChange);
+      })
+      .catch(() => {});
+
+    return () => {
+      if (batteryObj) {
+        batteryObj.removeEventListener('levelchange', handleBatteryChange);
+        batteryObj.removeEventListener('chargingchange', handleBatteryChange);
+      }
+    };
+  }, []);
+
+  // Geolocation watcher (adapts accuracy & interval in Battery-Saver Crisis Mode)
   useEffect(() => {
     if (!('geolocation' in navigator) || (!user && !isSandboxMode)) return;
 
@@ -194,11 +249,15 @@ export default function App() {
       () => {
         // user denied or unavailable
       },
-      { enableHighAccuracy: true, maximumAge: 15000, timeout: 6000 }
+      {
+        enableHighAccuracy: !batterySaver,
+        maximumAge: batterySaver ? 60000 : 15000,
+        timeout: 6000,
+      }
     );
 
     return () => navigator.geolocation.clearWatch(watchId);
-  }, [user, userRole, isAdmin, isVerified, isSandboxMode]);
+  }, [user, userRole, isAdmin, isVerified, isSandboxMode, batterySaver]);
 
   // Firebase Auth & real-time user profile listener (fixes sign-up race condition)
   useEffect(() => {
@@ -401,6 +460,10 @@ export default function App() {
     }
   }, [isSandboxMode, sandbox.broadcasts[0]?.id]);
 
+  if (vaultLocked) {
+    return <VaultLockScreen onUnlocked={() => setVaultLocked(false)} />;
+  }
+
   if (loading) {
     return (
       <div className="min-h-screen bg-background flex flex-col items-center justify-center gap-3 text-accent font-display">
@@ -414,6 +477,15 @@ export default function App() {
     return (
       <div className="min-h-screen bg-background text-text font-sans selection:bg-accent/25">
         <div className="fixed top-4 right-4 z-50 flex items-center gap-2">
+          <NeuButton
+            variant="glass"
+            onClick={() => setToolkitOpen(true)}
+            aria-label="Open Offline Emergency Toolkit"
+            className="px-3 py-2 text-[11px] rounded-full"
+          >
+            <HeartPulse className="w-3.5 h-3.5 text-red-500" />
+            <span className="hidden sm:inline">Toolkit</span>
+          </NeuButton>
           <NeuButton
             variant="glass"
             onClick={() => setAiModalOpen(true)}
@@ -452,6 +524,13 @@ export default function App() {
         />
 
         <AIEngineModal open={aiModalOpen} onClose={() => setAiModalOpen(false)} />
+        <EmergencyToolkitModal
+          open={toolkitOpen}
+          onClose={() => setToolkitOpen(false)}
+          batterySaver={batterySaver}
+          onToggleBatterySaver={() => setBatterySaver((v) => !v)}
+          batteryLevel={batteryLevel}
+        />
         <ToastRegion />
       </div>
     );
@@ -563,6 +642,26 @@ export default function App() {
           )}
 
           <div className="flex items-center gap-2 order-2 sm:order-3">
+            {/* Offline Emergency Toolkit Button */}
+            <button
+              type="button"
+              onClick={() => setToolkitOpen(true)}
+              title="Offline Emergency Toolkit (CPR Metronome, Whistle, Hotlines, Language)"
+              aria-label="Open Offline Emergency Toolkit"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-[11px] font-mono font-semibold border transition-colors cursor-pointer ${
+                batterySaver
+                  ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-600 dark:text-emerald-400'
+                  : 'bg-surface border-border hover:border-red-500/50 text-text'
+              }`}
+            >
+              {batterySaver ? (
+                <BatteryCharging className="w-3.5 h-3.5 text-emerald-500" />
+              ) : (
+                <HeartPulse className="w-3.5 h-3.5 text-red-500" />
+              )}
+              <span className="hidden lg:inline">{batterySaver ? 'Eco' : 'Toolkit'}</span>
+            </button>
+
             {/* Local Gemma / AI Engine Pill */}
             <button
               type="button"
@@ -580,7 +679,18 @@ export default function App() {
                 }`}
               />
               <Cpu className="w-3.5 h-3.5 text-accent" />
-              <span className="hidden sm:inline max-w-[140px] truncate">{engineSummary.label}</span>
+              <span className="hidden sm:inline max-w-[130px] truncate">{engineSummary.label}</span>
+            </button>
+
+            {/* Cybersecurity & Vault Center */}
+            <button
+              type="button"
+              onClick={() => setSecurityOpen(true)}
+              title="Cybersecurity Center & AES-256-GCM Vault"
+              aria-label="Open Cybersecurity and Vault Center"
+              className="p-2 rounded-full border bg-surface border-border text-text-muted hover:text-emerald-500 hover:border-emerald-500/50 transition-colors cursor-pointer"
+            >
+              <Lock className="w-4 h-4" />
             </button>
 
             {currentView !== 'Citizen' && !isSandboxMode && (
@@ -636,6 +746,7 @@ export default function App() {
             userProfile={effectiveProfile}
             isSandbox={isSandboxMode}
             onOpenAIEngine={() => setAiModalOpen(true)}
+            onOpenToolkit={() => setToolkitOpen(true)}
           />
         )}
         {currentView === 'Doctor' && (
@@ -748,6 +859,20 @@ export default function App() {
 
       <SupportChatbot onOpenAIEngine={() => setAiModalOpen(true)} />
       <AIEngineModal open={aiModalOpen} onClose={() => setAiModalOpen(false)} />
+      <EmergencyToolkitModal
+        open={toolkitOpen}
+        onClose={() => setToolkitOpen(false)}
+        batterySaver={batterySaver}
+        onToggleBatterySaver={() => setBatterySaver((v) => !v)}
+        batteryLevel={batteryLevel}
+      />
+      <SecurityModal
+        open={securityOpen}
+        onClose={() => setSecurityOpen(false)}
+        isSandbox={isSandboxMode}
+        isAuthenticated={Boolean(user)}
+        onVaultLocked={() => setVaultLocked(true)}
+      />
       <ToastRegion />
     </div>
   );

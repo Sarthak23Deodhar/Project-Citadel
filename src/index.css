@@ -327,7 +327,7 @@ dialog.citadel-dialog::backdrop {
   }
 }
 
-/* Respect prefers-reduced-motion */
+/* Respect prefers-reduced-motion and Battery-Saver Crisis Mode */
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -337,4 +337,17 @@ dialog.citadel-dialog::backdrop {
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+:root[data-power-save="true"] *,
+:root[data-power-save="true"] *::before,
+:root[data-power-save="true"] *::after {
+  animation-duration: 0.01ms !important;
+  transition-duration: 0.01ms !important;
+}
+
+:root[data-power-save="true"] .glass {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  background: var(--surface) !important;
 }

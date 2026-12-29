@@ -68,18 +68,31 @@ Browser (React 19 PWA + Workbox Cache + Offline Sandbox)
 
 ---
 
-## Security Model
+## Security Model & Production Hardening
 
-- `firestore.rules` starts with default deny (`allow read, write: if false;`) and requires authentication on every collection.
-- **Admin access** is granted exclusively by the Firebase Auth custom claim `admin: true` (`request.auth.token.admin == true`).
-- **User profiles (`users/{userId}`)** are readable only by the owner or an admin; users cannot escalate `role` or `verified`.
-- **Privileged writes**:
-  - `triage_records` update/delete: admin or verified `Doctor`.
-  - `broadcasts` update/delete: admin or verified `NGO`; verified Doctors may only self-toggle their UID in `acceptedBy`.
-  - `resources/system_config` write: **admin only**.
-  - `resources/{docId}` (`ngo_hq`, `map_assets`) write: admin or verified `NGO`.
-  - `responder_locations/{userId}` write: owner who is admin, verified `Doctor`, or verified `NGO`.
-- **Server-side Gemini API key**: `GEMINI_API_KEY` is read strictly server-side in `/api/triage` and `/api/chat` (never injected into the client bundle) and protected by per-IP rate limiting.
+- **Default-Deny Firestore Rules (`firestore.rules`)**:
+  - Starts with `allow read, write: if false;` and requires authentication on every collection.
+  - **Admin access** is granted exclusively via Firebase Auth custom claim `admin: true`.
+  - **Anti-spoofing & schema validation**:
+    - `triage_records` create validates `symptoms` length, `esiScore` range (`1–5`), valid initial status, and prevents `reporterId` impersonation.
+    - `broadcasts` create blocks citizens from spoofing official command broadcasts — citizens may only emit their own `sos_*` distress beacons (`senderId == request.auth.uid`); only Command Admins and verified NGOs may create general broadcasts.
+    - `resources/system_config` write is restricted strictly to **Admin**; verified NGOs may update `ngo_hq` and `map_assets`.
+    - `audit_logs` is **append-only and immutable** (readable only by Admins; updates and deletes are unconditionally denied).
+- **Client-Side Cryptography (`src/lib/cryptoVault.ts`, `src/lib/emergencyPacket.ts`)**:
+  - **AES-256-GCM + PBKDF2-SHA256 (210,000 iterations)** offline vault encrypting local medical chats & sandbox PHI at rest behind a full-screen lock.
+  - **ECDSA P-256 + SHA-256** digital signatures for zero-infrastructure offline QR / 2G SMS Rescue Packets (`CITADEL1:...`), cryptographically verified upon Doctor ingestion.
+  - **Emergency Panic Wipe** for one-click local storage, chat, vault, and signing-key shredding.
+- **API & HTTP Hardening (`api/_shared.ts`, `vercel.json`)**:
+  - Zero-dependency **Firebase RS256 JWT verification** against Google's official X.509 signing certificates (`REQUIRE_FIREBASE_AUTH=true` in production; forged Bearer tokens are always rejected with `401`).
+  - **Prompt-injection boundaries** (`<patient_report>` / `<user_message>`) + control-character stripping + sliding-window per-IP rate limiting.
+  - Strict `Content-Security-Policy`, `Strict-Transport-Security` (HSTS), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and `Permissions-Policy` headers in `vercel.json`.
+
+## Real-World Field Resilience Features
+
+- **Offline Emergency Toolkit**: Interactive **110 BPM AHA CPR Metronome** (Web Audio API + 30-compression pacer), **3.1 kHz Acoustic Rescue Whistle** + visual strobe, one-tap regional emergency hotlines (`112`, `108`, `1078`, `101`, `911`, `999`), and an offline First-Aid Field Manual with critical do-nots.
+- **Zero-Infrastructure SOS Relay**: Scannable offline QR codes and 2G SMS handoff packets (`CITADEL1:...`) signed with ECDSA P-256 so stranded citizens can relay Medical ID + GPS + ESI triage when cellular data is dead, and Doctors can verify & import packets straight into the live triage queue.
+- **Multilingual AI Guidance**: Switch AI triage and first-aid output between **English, Hindi (हिन्दी), Marathi (मराठी), Tamil (தமிழ்), and Spanish (Español)** across both Local Gemma and Cloud Gemini.
+- **Battery-Saver Crisis Mode**: Automatic (<20% battery) or manual crisis power-save mode that halts GPU-heavy animations/blurs and drops GPS to low-power coarse polling.
 
 ---
 

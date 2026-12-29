@@ -3,6 +3,7 @@ import { NeuCircleButton } from './NeuCircleButton';
 import { NeuCard } from './NeuCard';
 import { NeuButton } from './NeuButton';
 import { ModalDialog } from './ModalDialog';
+import { RescuePacketModal } from './RescuePacketModal';
 import { runSmartTriage, getActiveEngineSummary } from '@/src/services/aiService';
 import {
   getModelSpec,
@@ -34,6 +35,8 @@ import {
   Sparkles,
   Trash2,
   Activity,
+  QrCode,
+  HeartPulse,
 } from 'lucide-react';
 import { db, auth } from '@/src/lib/firebase';
 import { collection, doc, getDoc, setDoc } from 'firebase/firestore';
@@ -42,6 +45,8 @@ import { prepareEmergencyMedia } from '@/src/lib/imageUtils';
 import { showToast } from '@/src/lib/toast';
 import { updateSandbox } from '@/src/lib/localDemoStore';
 import { formatRelativeTime } from '@/src/lib/geo';
+import { getLanguageSpec, getPreferredLanguage, subscribeLanguage, type SupportedLanguage } from '@/src/lib/firstAidManual';
+import { recordSecurityEvent } from '@/src/lib/auditLog';
 import Markdown from 'react-markdown';
 
 interface CitizenViewProps {
@@ -50,6 +55,7 @@ interface CitizenViewProps {
   userProfile?: UserProfile | null;
   isSandbox?: boolean;
   onOpenAIEngine: () => void;
+  onOpenToolkit?: () => void;
 }
 
 const SYMPTOM_PRESETS = [
@@ -79,12 +85,15 @@ export function CitizenView({
   userProfile,
   isSandbox = false,
   onOpenAIEngine,
+  onOpenToolkit,
 }: CitizenViewProps) {
   const [sosActive, setSosActive] = useState(false);
   const [symptoms, setSymptoms] = useState('');
   const [analyzing, setAnalyzing] = useState(false);
   const [streamingNote, setStreamingNote] = useState('');
   const [triageResult, setTriageResult] = useState<PatientRecord | null>(null);
+  const [packetRecord, setPacketRecord] = useState<PatientRecord | null>(null);
+  const [preferredLang, setPreferredLang] = useState<SupportedLanguage>(() => getPreferredLanguage());
   const [location, setLocation] = useState<{ lat: number; lng: number } | null>(null);
   const [manualLocation, setManualLocation] = useState('');
   const [showSosConfirm, setShowSosConfirm] = useState(false);
@@ -118,7 +127,12 @@ export function CitizenView({
     ('SpeechRecognition' in window || 'webkitSpeechRecognition' in window);
 
   useEffect(() => {
-    return subscribeOfflineEngine(setEngineSnap);
+    const unsub1 = subscribeOfflineEngine(setEngineSnap);
+    const unsub2 = subscribeLanguage(setPreferredLang);
+    return () => {
+      unsub1();
+      unsub2();
+    };
   }, []);
 
   useEffect(() => {
@@ -379,6 +393,12 @@ export function CitizenView({
 
       setTriageResult(record);
       clearMedia();
+      recordSecurityEvent({
+        action: 'SOS_DISPATCHED',
+        detail: `ESI ${record.esiScore} (${record.specialty || 'Emergency'}) triaged via ${record.modelLabel || 'Citadel AI'}.`,
+        severity: record.esiScore <= 2 ? 'warning' : 'info',
+        isSandbox,
+      });
       showToast({
         title: `SOS Dispatched · ESI Level ${record.esiScore}`,
         description: `Analyzed via ${record.modelLabel || 'Citadel AI'}${autoDispatched ? ' · Auto-recon deployed' : ''}.`,
@@ -507,6 +527,15 @@ export function CitizenView({
                 </button>
               ))}
             </div>
+
+            {onOpenToolkit && (
+              <div className="mt-5">
+                <NeuButton variant="neu-flat" className="px-4 py-2 text-[11px]" onClick={onOpenToolkit}>
+                  <HeartPulse className="w-4 h-4 text-red-500" />
+                  Offline CPR Metronome, Whistle &amp; Hotlines
+                </NeuButton>
+              </div>
+            )}
           </motion.div>
         ) : (
           <motion.div
@@ -519,10 +548,10 @@ export function CitizenView({
             <NeuCard glow="red" className="space-y-4">
               <div className="flex items-center justify-between gap-3">
                 <h2 className="text-lg font-display font-bold text-text flex items-center gap-2">
-                  <ShieldAlert className="text-red-500 w-5 h-5" /> Report Emergency Symptoms
+                  <ShieldAlert className="text-red-500 w-5 h-5" /> {getLanguageSpec(preferredLang).sosTitle}
                 </h2>
                 <span className="text-[10px] font-mono uppercase tracking-wider px-2.5 py-1 rounded-full bg-surface-inset border border-border text-text-muted">
-                  Strictness: {systemConfig.triageStrictness}
+                  Strictness: {systemConfig.triageStrictness} · {preferredLang.toUpperCase()}
                 </span>
               </div>
 
@@ -554,7 +583,7 @@ export function CitizenView({
                     id="citizen-symptoms"
                     value={symptoms}
                     onChange={(e) => setSymptoms(e.target.value)}
-                    placeholder="Describe injuries, breathing, consciousness, bleeding, or immediate hazard..."
+                    placeholder={getLanguageSpec(preferredLang).sosPromptPlaceholder}
                     className="glass-input h-32 resize-none text-sm pr-12"
                     required
                     minLength={4}
@@ -665,10 +694,19 @@ export function CitizenView({
                     <div className="flex items-center gap-2 text-emerald-600 dark:text-emerald-400 font-bold text-xs uppercase tracking-wider">
                       <CheckCircle2 className="w-4 h-4" /> Emergency Dispatched
                     </div>
-                    <span className="inline-flex items-center gap-1.5 text-[11px] font-mono px-2.5 py-1 rounded-full bg-accent/12 text-accent border border-accent/30">
-                      <Sparkles className="w-3 h-3" />
-                      {triageResult.modelLabel || 'Citadel AI'}
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <NeuButton
+                        variant="neu-flat"
+                        className="px-2.5 py-1 text-[10px]"
+                        onClick={() => setPacketRecord(triageResult)}
+                      >
+                        <QrCode className="w-3.5 h-3.5 text-accent" /> QR / 2G SMS Packet
+                      </NeuButton>
+                      <span className="inline-flex items-center gap-1.5 text-[11px] font-mono px-2.5 py-1 rounded-full bg-accent/12 text-accent border border-accent/30">
+                        <Sparkles className="w-3 h-3" />
+                        {triageResult.modelLabel || 'Citadel AI'}
+                      </span>
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
@@ -762,6 +800,15 @@ export function CitizenView({
                   <p className="text-xs text-text-muted truncate mt-0.5">{item.symptoms}</p>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setPacketRecord(item)}
+                    title="Export Signed Offline QR / 2G SMS Packet"
+                    aria-label="Export signed offline rescue packet"
+                    className="p-1.5 rounded-lg bg-surface border border-border text-text-muted hover:text-accent hover:border-accent/50 transition-colors cursor-pointer"
+                  >
+                    <QrCode className="w-3.5 h-3.5" />
+                  </button>
                   {item.eta && (
                     <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-md bg-amber-500/12 text-amber-600 dark:text-amber-400 border border-amber-500/30">
                       ETA {item.eta}
@@ -977,6 +1024,13 @@ export function CitizenView({
           </div>
         </div>
       </ModalDialog>
+
+      <RescuePacketModal
+        open={Boolean(packetRecord)}
+        onClose={() => setPacketRecord(null)}
+        record={packetRecord}
+        profile={userProfile}
+      />
     </div>
   );
 }

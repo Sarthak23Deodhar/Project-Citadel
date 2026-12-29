@@ -2,7 +2,7 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Default deny
+    // Default deny everything unless explicitly matched below
     match /{document=**} {
       allow read, write: if false;
     }
@@ -49,6 +49,26 @@ service cloud.firestore {
         && before.toSet().difference(after.toSet()).hasOnly([request.auth.uid]);
     }
 
+    function validTriageCreate() {
+      let d = request.resource.data;
+      return d.symptoms is string
+        && d.symptoms.size() >= 3
+        && d.symptoms.size() <= 8000
+        && d.status in ['Critical', 'Dispatched']
+        && (!('esiScore' in d) || (d.esiScore is int && d.esiScore >= 1 && d.esiScore <= 5))
+        && (!('reporterId' in d) || d.reporterId == request.auth.uid || isAdmin() || isVerifiedDoctor());
+    }
+
+    function validCitizenSosBroadcast(docId) {
+      let d = request.resource.data;
+      return docId.matches('sos_.*')
+        && d.senderId == request.auth.uid
+        && d.type is string
+        && d.type.size() >= 2
+        && d.type.size() <= 120
+        && d.severity in ['Low', 'Medium', 'High', 'Critical'];
+    }
+
     match /users/{userId} {
       allow read: if isOwner(userId) || isAdmin();
       allow create: if isAdmin() || (
@@ -65,13 +85,17 @@ service cloud.firestore {
 
     match /triage_records/{docId} {
       allow read: if isSignedIn();
-      allow create: if isSignedIn();
+      allow create: if isSignedIn() && validTriageCreate();
       allow update, delete: if isAdmin() || isVerifiedDoctor();
     }
 
     match /broadcasts/{docId} {
       allow read: if isSignedIn();
-      allow create: if isSignedIn();
+      // Anti-spoofing: citizens can only emit their own `sos_*` beacons;
+      // only Command Admins and verified NGOs may create general broadcasts.
+      allow create: if isAdmin()
+        || isVerifiedNGO()
+        || (isSignedIn() && validCitizenSosBroadcast(docId));
       allow update: if isAdmin()
         || isVerifiedNGO()
         || (isVerifiedDoctor() && isSelfAcceptToggleOnly());
@@ -91,6 +115,18 @@ service cloud.firestore {
     match /responder_locations/{userId} {
       allow read: if isSignedIn();
       allow write: if isOwner(userId) && (isAdmin() || isVerifiedDoctor() || isVerifiedNGO());
+    }
+
+    // Immutable, append-only security audit trail
+    match /audit_logs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isSignedIn()
+        && request.resource.data.actorId == request.auth.uid
+        && request.resource.data.action is string
+        && request.resource.data.action.size() >= 2
+        && request.resource.data.action.size() <= 80
+        && request.resource.data.timestamp is int;
+      allow update, delete: if false;
     }
   }
 }

@@ -42,9 +42,24 @@ beforeEach(async () => {
     await setDoc(doc(db, 'users', 'docVerified'), { role: 'Doctor', verified: true });
     await setDoc(doc(db, 'users', 'ngoPending'), { role: 'NGO', verified: false });
     await setDoc(doc(db, 'users', 'ngoVerified'), { role: 'NGO', verified: true });
-    await setDoc(doc(db, 'triage_records', 't1'), { symptoms: 'chest pain', status: 'Critical', esiScore: 1 });
-    await setDoc(doc(db, 'broadcasts', 'b1'), { type: 'Evacuation', severity: 'Critical', acceptedBy: [] });
+    await setDoc(doc(db, 'triage_records', 't1'), {
+      symptoms: 'chest pain',
+      status: 'Critical',
+      esiScore: 1,
+      reporterId: 'citizen1',
+    });
+    await setDoc(doc(db, 'broadcasts', 'b1'), {
+      type: 'Evacuation',
+      severity: 'Critical',
+      acceptedBy: [],
+      senderId: 'admin1',
+    });
     await setDoc(doc(db, 'resources', 'ngo_hq'), { bloodLevel: 50 });
+    await setDoc(doc(db, 'audit_logs', 'aud1'), {
+      action: 'VERIFY_RESPONDER',
+      actorId: 'admin1',
+      timestamp: 1700000000000,
+    });
   });
 });
 
@@ -53,9 +68,10 @@ describe('firestore.rules', () => {
     const db = testEnv.unauthenticatedContext().firestore();
     await assertFails(getDoc(doc(db, 'users', 'citizen1')));
     await assertFails(getDoc(doc(db, 'triage_records', 't1')));
-    await assertFails(setDoc(doc(db, 'triage_records', 't2'), { symptoms: 'test' }));
+    await assertFails(setDoc(doc(db, 'triage_records', 't2'), { symptoms: 'test', status: 'Critical' }));
     await assertFails(getDoc(doc(db, 'broadcasts', 'b1')));
     await assertFails(getDoc(doc(db, 'resources', 'ngo_hq')));
+    await assertFails(getDoc(doc(db, 'audit_logs', 'aud1')));
   });
 
   it('allows user self-creation only with non-Admin role and verified=false', async () => {
@@ -93,26 +109,78 @@ describe('firestore.rules', () => {
     await assertSucceeds(updateDoc(doc(adminDb, 'users', 'docPending'), { verified: true }));
   });
 
-  it('enforces verified Doctor requirement on triage_records updates and deletes', async () => {
+  it('enforces triage_records schema validation, anti-impersonation, and verified Doctor updates', async () => {
     const citizenDb = testEnv.authenticatedContext('citizen1').firestore();
     const pendingDocDb = testEnv.authenticatedContext('docPending').firestore();
     const verifiedDocDb = testEnv.authenticatedContext('docVerified').firestore();
     const adminDb = testEnv.authenticatedContext('admin1', { admin: true }).firestore();
 
-    await assertSucceeds(setDoc(doc(citizenDb, 'triage_records', 't_new'), { symptoms: 'sprain', status: 'Critical' }));
+    // Valid citizen SOS creation
+    await assertSucceeds(
+      setDoc(doc(citizenDb, 'triage_records', 't_new'), {
+        symptoms: 'twisted ankle sprain',
+        status: 'Critical',
+        esiScore: 4,
+        reporterId: 'citizen1',
+      })
+    );
+
+    // Invalid schema / ESI out of range / reporter impersonation must fail
+    await assertFails(
+      setDoc(doc(citizenDb, 'triage_records', 't_bad_esi'), {
+        symptoms: 'chest pain',
+        status: 'Critical',
+        esiScore: 99,
+        reporterId: 'citizen1',
+      })
+    );
+    await assertFails(
+      setDoc(doc(citizenDb, 'triage_records', 't_spoof_reporter'), {
+        symptoms: 'chest pain',
+        status: 'Critical',
+        esiScore: 2,
+        reporterId: 'someoneElse',
+      })
+    );
+
     await assertFails(updateDoc(doc(citizenDb, 'triage_records', 't1'), { status: 'Resolved' }));
     await assertFails(updateDoc(doc(pendingDocDb, 'triage_records', 't1'), { status: 'Dispatched' }));
     await assertSucceeds(updateDoc(doc(verifiedDocDb, 'triage_records', 't1'), { status: 'Dispatched' }));
     await assertSucceeds(deleteDoc(doc(adminDb, 'triage_records', 't1')));
   });
 
-  it('enforces verified NGO requirement on broadcasts and resources', async () => {
+  it('prevents citizen broadcast spoofing and enforces NGO/Admin permissions on broadcasts & resources', async () => {
     const citizenDb = testEnv.authenticatedContext('citizen1').firestore();
     const pendingNgoDb = testEnv.authenticatedContext('ngoPending').firestore();
     const verifiedNgoDb = testEnv.authenticatedContext('ngoVerified').firestore();
     const verifiedDocDb = testEnv.authenticatedContext('docVerified').firestore();
+    const adminDb = testEnv.authenticatedContext('admin1', { admin: true }).firestore();
 
-    await assertSucceeds(setDoc(doc(citizenDb, 'broadcasts', 'b_sos'), { type: 'SOS', severity: 'High' }));
+    // Citizen can create their own sos_* distress beacon
+    await assertSucceeds(
+      setDoc(doc(citizenDb, 'broadcasts', 'sos_123'), {
+        type: 'SOS: Trauma',
+        severity: 'High',
+        senderId: 'citizen1',
+      })
+    );
+
+    // Citizen CANNOT spoof an official non-sos command broadcast or spoof senderId
+    await assertFails(
+      setDoc(doc(citizenDb, 'broadcasts', 'bdc_fake_evac'), {
+        type: 'Evacuation',
+        severity: 'Critical',
+        senderId: 'citizen1',
+      })
+    );
+    await assertFails(
+      setDoc(doc(citizenDb, 'broadcasts', 'sos_spoof'), {
+        type: 'SOS: Fake',
+        severity: 'Critical',
+        senderId: 'admin1',
+      })
+    );
+
     await assertFails(updateDoc(doc(pendingNgoDb, 'broadcasts', 'b1'), { severity: 'Low' }));
     await assertFails(deleteDoc(doc(pendingNgoDb, 'broadcasts', 'b1')));
     await assertFails(setDoc(doc(pendingNgoDb, 'resources', 'ngo_hq'), { bloodLevel: 10 }, { merge: true }));
@@ -122,7 +190,6 @@ describe('firestore.rules', () => {
     await assertSucceeds(setDoc(doc(verifiedNgoDb, 'resources', 'map_assets'), { assets: [] }, { merge: true }));
 
     // Only admins may modify global system_config
-    const adminDb = testEnv.authenticatedContext('admin1', { admin: true }).firestore();
     await assertFails(setDoc(doc(verifiedNgoDb, 'resources', 'system_config'), { triageStrictness: 'Strict' }));
     await assertSucceeds(setDoc(doc(adminDb, 'resources', 'system_config'), { triageStrictness: 'Strict' }));
 
@@ -131,5 +198,32 @@ describe('firestore.rules', () => {
     await assertSucceeds(updateDoc(doc(verifiedDocDb, 'broadcasts', 'b1'), { acceptedBy: arrayRemove('docVerified') }));
     await assertFails(updateDoc(doc(verifiedDocDb, 'broadcasts', 'b1'), { acceptedBy: arrayUnion('someoneElse') }));
     await assertFails(updateDoc(doc(verifiedDocDb, 'broadcasts', 'b1'), { severity: 'Low' }));
+  });
+
+  it('enforces immutable append-only audit_logs readable only by admins', async () => {
+    const citizenDb = testEnv.authenticatedContext('citizen1').firestore();
+    const adminDb = testEnv.authenticatedContext('admin1', { admin: true }).firestore();
+
+    // Signed-in user can append their own audit entry, cannot read or forge another actorId
+    await assertSucceeds(
+      setDoc(doc(citizenDb, 'audit_logs', 'aud_new'), {
+        action: 'SOS_DISPATCH',
+        actorId: 'citizen1',
+        timestamp: 1700000001000,
+      })
+    );
+    await assertFails(
+      setDoc(doc(citizenDb, 'audit_logs', 'aud_spoof'), {
+        action: 'VERIFY_RESPONDER',
+        actorId: 'admin1',
+        timestamp: 1700000001000,
+      })
+    );
+    await assertFails(getDoc(doc(citizenDb, 'audit_logs', 'aud1')));
+
+    // Admins can read audit_logs, but even Admins cannot update or delete historical audit entries
+    await assertSucceeds(getDoc(doc(adminDb, 'audit_logs', 'aud1')));
+    await assertFails(updateDoc(doc(adminDb, 'audit_logs', 'aud1'), { action: 'TAMPERED' }));
+    await assertFails(deleteDoc(doc(adminDb, 'audit_logs', 'aud1')));
   });
 });

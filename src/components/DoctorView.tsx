@@ -18,6 +18,8 @@ import {
   Check,
   UserCheck,
   Stethoscope,
+  QrCode,
+  ShieldAlert,
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import Markdown from 'react-markdown';
@@ -30,6 +32,12 @@ import { showToast } from '@/src/lib/toast';
 import { generateClinicalHandover } from '@/src/services/aiService';
 import { updateSandbox } from '@/src/lib/localDemoStore';
 import { formatRelativeTime } from '@/src/lib/geo';
+import {
+  packetToPatientRecord,
+  parseAndVerifyRescuePacket,
+  type VerifiedRescuePacket,
+} from '@/src/lib/emergencyPacket';
+import { recordSecurityEvent } from '@/src/lib/auditLog';
 
 interface DoctorViewProps {
   patients: PatientRecord[];
@@ -61,6 +69,13 @@ export function DoctorView({
   const [handoverSource, setHandoverSource] = useState<string>('');
   const [generatingBrief, setGeneratingBrief] = useState(false);
   const [copiedBrief, setCopiedBrief] = useState(false);
+
+  // Offline Relay Packet Importer
+  const [showRelayModal, setShowRelayModal] = useState(false);
+  const [relayInput, setRelayInput] = useState('');
+  const [verifiedPacket, setVerifiedPacket] = useState<VerifiedRescuePacket | null>(null);
+  const [relayError, setRelayError] = useState<string | null>(null);
+  const [importingPacket, setImportingPacket] = useState(false);
 
   const selectedPatient = useMemo(
     () => patients.find((p) => p.id === selectedPatientId) || null,
@@ -227,6 +242,71 @@ export function DoctorView({
     }
   };
 
+  const handleVerifyRelayInput = async (raw: string) => {
+    setRelayInput(raw);
+    setRelayError(null);
+    setVerifiedPacket(null);
+    if (!raw.includes('CITADEL1:')) return;
+    try {
+      const verified = await parseAndVerifyRescuePacket(raw);
+      setVerifiedPacket(verified);
+    } catch (err) {
+      setRelayError(err instanceof Error ? err.message : 'Invalid relay packet.');
+    }
+  };
+
+  const handleIngestRelayPacket = async () => {
+    if (!verifiedPacket) return;
+    if (!verifiedPacket.integrityValid) {
+      showToast({
+        title: 'Integrity check failed',
+        description: 'Packet SHA-256 digest does not match payload — possible tampering or truncation.',
+        tone: 'error',
+      });
+      return;
+    }
+
+    setImportingPacket(true);
+    const record = packetToPatientRecord(verifiedPacket);
+    const actorUid = isSandbox ? 'med_unit_04' : auth.currentUser?.uid || 'doctor';
+
+    try {
+      if (isSandbox) {
+        updateSandbox((prev) => ({
+          ...prev,
+          patients: [record, ...prev.patients],
+        }));
+      } else {
+        const cleanRecord = Object.fromEntries(
+          Object.entries({ ...record, reporterId: actorUid }).filter(([, v]) => v !== undefined)
+        );
+        await setDoc(doc(db, 'triage_records', record.id), cleanRecord);
+      }
+
+      await recordSecurityEvent({
+        action: 'RELAY_PACKET_INGESTED',
+        detail: `Imported verified offline SOS packet #${record.id} (ESI ${record.esiScore}, ECDSA=${verifiedPacket.signatureValid}).`,
+        severity: 'info',
+        isSandbox,
+      });
+
+      setShowRelayModal(false);
+      setRelayInput('');
+      setVerifiedPacket(null);
+      setSelectedPatientId(record.id);
+      showToast({
+        title: 'Offline Rescue Packet Ingested',
+        description: `Case #${record.id.slice(0, 8)} added to triage feed.`,
+        tone: 'success',
+      });
+    } catch (err) {
+      const info = handleFirestoreError(err, OperationType.CREATE, `triage_records/${record.id}`);
+      showToast({ title: 'Packet import failed', description: info.friendlyMessage, tone: 'error' });
+    } finally {
+      setImportingPacket(false);
+    }
+  };
+
   const criticalCount = patients.filter((p) => p.esiScore <= 2 && p.status !== 'Resolved').length;
   const activeCount = patients.filter((p) => p.status !== 'Resolved').length;
   const resolvedCount = patients.filter((p) => p.status === 'Resolved').length;
@@ -243,7 +323,14 @@ export function DoctorView({
             Prioritized by Emergency Severity Index (ESI 1 → 5) with live GPS responder telemetry.
           </p>
         </div>
-        <div className="flex items-center gap-2 text-xs font-mono">
+        <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+          <NeuButton
+            variant="neu-flat"
+            className="px-3 py-1.5 text-[11px]"
+            onClick={() => setShowRelayModal(true)}
+          >
+            <QrCode className="w-3.5 h-3.5 text-accent" /> Ingest Relay Packet
+          </NeuButton>
           <span className="px-2.5 py-1 rounded-full bg-red-500/12 text-red-600 dark:text-red-400 border border-red-500/25 font-bold">
             {criticalCount} Critical
           </span>
@@ -689,6 +776,81 @@ export function DoctorView({
             )}
           </div>
         )}
+      </ModalDialog>
+
+      {/* Signed Offline Relay Packet Ingest Modal */}
+      <ModalDialog
+        open={showRelayModal}
+        onClose={() => {
+          setShowRelayModal(false);
+          setRelayError(null);
+        }}
+        title="Ingest Signed Offline Relay Packet"
+        subtitle="Cryptographically verify & import CITADEL1 packets received via SMS, QR, or radio"
+        icon={<QrCode className="w-5 h-5 text-accent" />}
+        maxWidthClass="max-w-lg"
+      >
+        <div className="space-y-4">
+          <div>
+            <label htmlFor="doc-relay-input" className="block text-xs font-mono uppercase text-text-muted mb-1.5">
+              Paste SMS Text or CITADEL1:... Code
+            </label>
+            <textarea
+              id="doc-relay-input"
+              value={relayInput}
+              onChange={(e) => handleVerifyRelayInput(e.target.value)}
+              placeholder="Paste entire SOS SMS message or CITADEL1:... payload here..."
+              className="glass-input h-28 text-xs font-mono resize-none"
+            />
+          </div>
+
+          {relayError && (
+            <div role="alert" className="p-3 rounded-xl bg-red-500/10 border border-red-500/35 text-xs text-red-500 flex items-center gap-2">
+              <ShieldAlert className="w-4 h-4 shrink-0" />
+              <span>{relayError}</span>
+            </div>
+          )}
+
+          {verifiedPacket && (
+            <div className="p-3.5 rounded-xl bg-surface-inset border border-border space-y-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2 font-mono">
+                <span
+                  className={`px-2 py-0.5 rounded-full font-bold ${
+                    verifiedPacket.integrityValid
+                      ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                      : 'bg-red-500/15 text-red-500'
+                  }`}
+                >
+                  {verifiedPacket.integrityValid ? 'SHA-256 Valid' : 'SHA-256 TAMPERED'}
+                </span>
+                {verifiedPacket.signatureValid && (
+                  <span className="px-2 py-0.5 rounded-full bg-accent/15 text-accent font-bold">
+                    ECDSA P-256 Verified · {verifiedPacket.signerFingerprint?.slice(0, 8)}
+                  </span>
+                )}
+              </div>
+              <p className="text-text font-bold">
+                ESI {verifiedPacket.payload.esi} · {verifiedPacket.payload.sp}
+              </p>
+              <p className="text-text-muted">{verifiedPacket.payload.sym}</p>
+              {(verifiedPacket.payload.bt || verifiedPacket.payload.alg) && (
+                <p className="font-mono text-[11px] text-red-500">
+                  Medical ID: {verifiedPacket.payload.bt || 'Unknown Blood'}
+                  {verifiedPacket.payload.alg ? ` · Allergies: ${verifiedPacket.payload.alg}` : ''}
+                </p>
+              )}
+            </div>
+          )}
+
+          <NeuButton
+            variant="primary"
+            className="w-full"
+            disabled={!verifiedPacket || !verifiedPacket.integrityValid || importingPacket}
+            onClick={handleIngestRelayPacket}
+          >
+            {importingPacket ? 'Importing...' : 'Verify & Import into Triage Queue'}
+          </NeuButton>
+        </div>
       </ModalDialog>
     </div>
   );

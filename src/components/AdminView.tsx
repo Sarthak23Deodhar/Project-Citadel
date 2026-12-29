@@ -37,6 +37,7 @@ import { showToast } from '../lib/toast';
 import { MapView } from './MapView';
 import { resetSandboxData, subscribeSandbox, updateSandbox } from '../lib/localDemoStore';
 import { formatRelativeTime } from '../lib/geo';
+import { recordSecurityEvent } from '../lib/auditLog';
 import type { EmergencyBroadcast, PatientRecord, SystemConfig, TriageStrictness, UserProfile } from '../types';
 
 interface BroadcastTemplate {
@@ -288,6 +289,12 @@ export function AdminView({ systemConfig, userLocation, isSandbox = false }: Adm
       setIsConfirming(false);
       setHasExplicitlyConfirmed(false);
       handleTemplateChange('evac');
+      recordSecurityEvent({
+        action: 'GLOBAL_BROADCAST',
+        detail: `Dispatched ${payload.severity} broadcast: ${payload.type}`,
+        severity: payload.severity === 'Critical' ? 'critical' : 'warning',
+        isSandbox,
+      });
       showToast({ title: 'Global Emergency Broadcast Dispatched', tone: 'success' });
     } catch (err) {
       const info = handleFirestoreError(err, OperationType.WRITE, 'broadcasts');
@@ -407,6 +414,12 @@ export function AdminView({ systemConfig, userLocation, isSandbox = false }: Adm
       } else {
         await updateDoc(doc(db, 'users', userId), { verified });
       }
+      recordSecurityEvent({
+        action: verified ? 'RESPONDER_VERIFIED' : 'RESPONDER_REVOKED',
+        detail: `Admin set verified=${verified} for responder UID ${userId}.`,
+        severity: verified ? 'info' : 'warning',
+        isSandbox,
+      });
       showToast({
         title: verified ? 'Responder Verified' : 'Responder Privileges Revoked',
         tone: verified ? 'success' : 'warning',
