@@ -1,326 +1,438 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { MapContainer, TileLayer, Marker, Popup, useMap } from 'react-leaflet';
 import MarkerClusterGroup from 'react-leaflet-cluster';
 import 'leaflet/dist/leaflet.css';
 import L from 'leaflet';
-import { NeuCard } from './NeuCard';
-import { Filter, AlertCircle, Building2, ShieldPlus, LocateFixed } from 'lucide-react';
-import { motion } from 'motion/react';
+import {
+  AlertCircle,
+  Building2,
+  ShieldPlus,
+  LocateFixed,
+  Layers,
+  Crosshair,
+  Radio,
+} from 'lucide-react';
 import { db } from '../lib/firebase';
-import { collection, query, onSnapshot } from 'firebase/firestore';
+import { collection, doc, onSnapshot, query } from 'firebase/firestore';
 import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
+import { subscribeTheme } from '../lib/theme';
+import { buildDefaultMapAssets, subscribeSandbox } from '../lib/localDemoStore';
+import { cn } from '../lib/utils';
+import type { EmergencyBroadcast, MapAsset, PatientRecord } from '../types';
 
-// Fix Leaflet's default icon path issues
-delete (L.Icon.Default.prototype as any)._getIconUrl;
-L.Icon.Default.mergeOptions({
-  iconRetinaUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-icon-2x.png',
-  iconUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-icon.png',
-  shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-shadow.png',
-});
-
-const getResponderIcon = () => {
-  const html = `
-    <div class="flex items-center justify-center w-8 h-8 rounded-full border-2 border-white bg-blue-500 text-white shadow-lg font-bold text-[10px] tracking-tighter shadow-black/30">
-      <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-cross"><path d="M11 2a2 2 0 0 0-2 2v5H4a2 2 0 0 0-2 2v2c0 1.1.9 2 2 2h5v5c0 1.1.9 2 2 2h2a2 2 0 0 0 2-2v-5h5a2 2 0 0 0 2-2v-2a2 2 0 0 0-2-2h-5V4a2 2 0 0 0-2-2h-2z"/></svg>
-    </div>
-  `;
-  return new L.DivIcon({
-    html,
+const getResponderIcon = () =>
+  new L.DivIcon({
+    html: `<div style="width:32px;height:32px;border-radius:9999px;border:2px solid #fff;background:#0284c7;color:#fff;display:flex;align-items:center;justify-content:center;box-shadow:0 4px 12px rgba(0,0,0,0.4);font-weight:700;font-size:12px;">+</div>`,
     className: 'bg-transparent border-none',
     iconSize: [32, 32],
     iconAnchor: [16, 16],
-    popupAnchor: [0, -16]
+    popupAnchor: [0, -16],
   });
-};
 
 const getIncidentIcon = (severity: string, type: string, esiScore?: number) => {
-  let bgClass = 'bg-blue-500 border-white text-white';
-  let pulseClass = '';
+  let bg = '#2563eb';
+  let fg = '#ffffff';
   let size = 32;
+  let pulse = '';
   let label = severity.charAt(0);
 
   if (esiScore !== undefined) {
-    label = esiScore.toString();
-    switch (esiScore) {
-      case 1:
-        bgClass = 'bg-red-600 border-white text-white scale-110 ring-4 ring-red-600/30';
-        pulseClass = 'animate-pulse';
-        size = 36;
-        break;
-      case 2:
-        bgClass = 'bg-orange-500 border-white text-white scale-105';
-        size = 34;
-        break;
-      case 3:
-        bgClass = 'bg-amber-500 border-white text-white';
-        size = 32;
-        break;
-      case 4:
-        bgClass = 'bg-yellow-400 border-white text-black';
-        size = 30;
-        break;
-      case 5:
-        bgClass = 'bg-emerald-500 border-white text-white';
-        size = 28;
-        break;
+    label = String(esiScore);
+    if (esiScore === 1) {
+      bg = '#dc2626';
+      size = 38;
+      pulse = 'box-shadow:0 0 0 6px rgba(220,38,38,0.3),0 4px 12px rgba(0,0,0,0.45);';
+    } else if (esiScore === 2) {
+      bg = '#ea580c';
+      size = 35;
+    } else if (esiScore === 3) {
+      bg = '#d97706';
+      size = 32;
+    } else if (esiScore === 4) {
+      bg = '#eab308';
+      fg = '#0f172a';
+      size = 30;
+    } else {
+      bg = '#059669';
+      size = 28;
     }
   } else {
-    // Fallback for broadcasts or cases where esiScore is missing
-    bgClass = severity === 'Critical' ? 'bg-red-600 border-white text-white scale-110 ring-4 ring-red-600/30 animate-pulse' :
-              severity === 'High' ? 'bg-orange-500 border-white text-white' :
-              severity === 'Medium' ? 'bg-amber-500 border-white text-white' :
-              'bg-blue-500 border-white text-white';
+    bg =
+      severity === 'Critical'
+        ? '#dc2626'
+        : severity === 'High'
+          ? '#ea580c'
+          : severity === 'Medium'
+            ? '#d97706'
+            : '#2563eb';
     size = severity === 'Critical' ? 36 : 32;
   }
-                   
-  const html = `
-    <div class="flex items-center justify-center w-full h-full rounded-full border-2 shadow-lg ${bgClass} ${pulseClass} font-bold text-xs tracking-tighter shadow-black/30 transition-all duration-300">
-      <div class="flex flex-col items-center leading-none">
-        <span class="text-[10px] opacity-70">${type.charAt(0)}</span>
-        <span>${label}</span>
-      </div>
-    </div>
-  `;
+
   return new L.DivIcon({
-    html,
+    html: `<div style="width:${size}px;height:${size}px;border-radius:9999px;border:2px solid #fff;background:${bg};color:${fg};display:flex;flex-direction:column;align-items:center;justify-content:center;font-weight:800;font-size:11px;line-height:1;${pulse || 'box-shadow:0 4px 12px rgba(0,0,0,0.4);'}"><span style="font-size:8px;opacity:0.85;">${type.charAt(0).toUpperCase()}</span><span>${label}</span></div>`,
     className: 'bg-transparent border-none',
     iconSize: [size, size],
     iconAnchor: [size / 2, size / 2],
-    popupAnchor: [0, -size / 2]
+    popupAnchor: [0, -size / 2],
   });
 };
 
-const getDepotIcon = (type: string) => {
-  const html = `
-    <div class="flex items-center justify-center w-8 h-8 rounded-md border-2 border-white bg-blue-600 text-white shadow-lg font-bold text-[10px] uppercase tracking-tighter shadow-black/30">
-      ${type.substring(0, 3)}
-    </div>
-  `;
-  return new L.DivIcon({
-    html,
+const getDepotIcon = (category: string) =>
+  new L.DivIcon({
+    html: `<div style="width:32px;height:32px;border-radius:8px;border:2px solid #fff;background:#1d4ed8;color:#fff;display:flex;align-items:center;justify-content:center;box-shadow:0 4px 12px rgba(0,0,0,0.4);font-weight:800;font-size:9px;text-transform:uppercase;letter-spacing:-0.03em;">${category.slice(0, 3)}</div>`,
     className: 'bg-transparent border-none',
     iconSize: [32, 32],
     iconAnchor: [16, 16],
-    popupAnchor: [0, -16]
+    popupAnchor: [0, -16],
   });
-};
 
-const getSafeZoneIcon = () => {
-  const html = `
-    <div class="flex items-center justify-center w-8 h-8 rounded-full border-2 border-white bg-emerald-500 text-white shadow-lg font-bold text-xs uppercase shadow-black/30">
-      SZ
-    </div>
-  `;
-  return new L.DivIcon({
-    html,
+const getSafeZoneIcon = () =>
+  new L.DivIcon({
+    html: `<div style="width:32px;height:32px;border-radius:9999px;border:2px solid #fff;background:#059669;color:#fff;display:flex;align-items:center;justify-content:center;box-shadow:0 4px 12px rgba(0,0,0,0.4);font-weight:800;font-size:10px;">SZ</div>`,
     className: 'bg-transparent border-none',
     iconSize: [32, 32],
     iconAnchor: [16, 16],
-    popupAnchor: [0, -16]
+    popupAnchor: [0, -16],
   });
-};
 
-// Dummy data for depots and safe zones, since they aren't fully dynamic yet
-const INITIAL_DEPOTS = [
-  { id: 'd1', pos: [51.508, -0.11], name: 'Central Depot A', type: 'Medical' },
-  { id: 'd2', pos: [51.495, -0.08], name: 'Outpost B', type: 'Food' }
-];
-
-const INITIAL_SAFEZONES = [
-  { id: 's1', pos: [51.515, -0.09], name: 'Shelter Alpha' },
-  { id: 's2', pos: [51.49, -0.11], name: 'Medical Tent 1' }
-];
-
-export interface MapViewProps {
-  onItemAction?: (id: string, itemType: 'incident' | 'broadcast') => void;
-  actionLabel?: string;
-  className?: string;
+function MapRecenterController({ center, trigger }: { center: [number, number]; trigger: number }) {
+  const map = useMap();
+  useEffect(() => {
+    if (trigger > 0) {
+      map.flyTo(center, 13, { duration: 0.7 });
+    }
+  }, [map, center, trigger]);
+  return null;
 }
 
-export function MapView({ onItemAction, actionLabel, className }: MapViewProps = {}) {
+export interface MapViewProps {
+  onItemAction?: (id: string, itemType: 'incident' | 'broadcast' | 'asset') => void;
+  actionLabel?: string;
+  className?: string;
+  userLocation?: { lat: number; lng: number } | null;
+  isSandbox?: boolean;
+}
+
+export function MapView({
+  onItemAction,
+  actionLabel,
+  className,
+  userLocation,
+  isSandbox = false,
+}: MapViewProps) {
+  const [showFilters, setShowFilters] = useState(false);
   const [showIncidents, setShowIncidents] = useState(true);
   const [showDepots, setShowDepots] = useState(true);
   const [showSafeZones, setShowSafeZones] = useState(true);
   const [showBroadcasts, setShowBroadcasts] = useState(true);
   const [incidentSeverityFilter, setIncidentSeverityFilter] = useState('All');
   const [depotTypeFilter, setDepotTypeFilter] = useState('All');
-  
-  const [incidents, setIncidents] = useState<any[]>([]);
-  const [broadcasts, setBroadcasts] = useState<any[]>([]);
-  const [responderLocations, setResponderLocations] = useState<Record<string, {lat: number, lng: number}>>({});
+  const [isDark, setIsDark] = useState(true);
+  const [recenterTick, setRecenterTick] = useState(0);
+
+  const [incidents, setIncidents] = useState<Array<PatientRecord & { pos: [number, number]; severity: string; type: string }>>([]);
+  const [broadcasts, setBroadcasts] = useState<Array<EmergencyBroadcast & { pos: [number, number] }>>([]);
+  const [responderLocations, setResponderLocations] = useState<Record<string, { lat: number; lng: number }>>({});
+  const [mapAssets, setMapAssets] = useState<MapAsset[]>(() =>
+    buildDefaultMapAssets(userLocation?.lat, userLocation?.lng)
+  );
 
   useEffect(() => {
-    const q = query(collection(db, 'triage_records'));
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const records: any[] = [];
-      snapshot.forEach(doc => {
-        const data = doc.data();
-        if (data.location) {
-          records.push({
-            id: doc.id,
-            pos: [data.location.lat, data.location.lng],
-            type: data.specialty || 'General',
-            severity: data.esiScore === 1 ? 'Critical' : data.esiScore === 2 ? 'High' : data.esiScore === 3 ? 'Medium' : 'Low',
-            ...data
-          });
+    return subscribeTheme(({ resolved }) => setIsDark(resolved === 'dark'));
+  }, []);
+
+  useEffect(() => {
+    if (isSandbox) {
+      return subscribeSandbox((s) => {
+        setIncidents(
+          s.patients
+            .filter((p) => p.location)
+            .map((p) => ({
+              ...p,
+              pos: [p.location!.lat, p.location!.lng] as [number, number],
+              type: p.specialty || 'General',
+              severity:
+                p.esiScore === 1 ? 'Critical' : p.esiScore === 2 ? 'High' : p.esiScore === 3 ? 'Medium' : 'Low',
+            }))
+        );
+        setBroadcasts(
+          s.broadcasts
+            .filter((b) => b.location && typeof b.location === 'object' && typeof b.location.lat === 'number')
+            .map((b) => ({
+              ...b,
+              pos: [(b.location as { lat: number; lng: number }).lat, (b.location as { lat: number; lng: number }).lng],
+            }))
+        );
+        setResponderLocations(s.responderLocations);
+        setMapAssets(s.mapAssets);
+      });
+    }
+
+    const unsubInc = onSnapshot(
+      query(collection(db, 'triage_records')),
+      (snapshot) => {
+        const records: Array<PatientRecord & { pos: [number, number]; severity: string; type: string }> = [];
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data() as PatientRecord;
+          if (data.location && typeof data.location.lat === 'number') {
+            records.push({
+              ...data,
+              id: docSnap.id,
+              pos: [data.location.lat, data.location.lng],
+              type: data.specialty || 'General',
+              severity:
+                data.esiScore === 1
+                  ? 'Critical'
+                  : data.esiScore === 2
+                    ? 'High'
+                    : data.esiScore === 3
+                      ? 'Medium'
+                      : 'Low',
+            });
+          }
+        });
+        setIncidents(records);
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, 'triage_records', { silent: true })
+    );
+
+    const unsubBdc = onSnapshot(
+      query(collection(db, 'broadcasts')),
+      (snapshot) => {
+        const records: Array<EmergencyBroadcast & { pos: [number, number] }> = [];
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data() as EmergencyBroadcast;
+          if (data.location && typeof data.location === 'object' && typeof data.location.lat === 'number') {
+            records.push({
+              ...data,
+              id: docSnap.id,
+              pos: [data.location.lat, data.location.lng],
+            });
+          }
+        });
+        setBroadcasts(records);
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, 'broadcasts', { silent: true })
+    );
+
+    const unsubResp = onSnapshot(
+      query(collection(db, 'responder_locations')),
+      (snapshot) => {
+        const currentLocs: Record<string, { lat: number; lng: number }> = {};
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data();
+          if (data.location && typeof data.location.lat === 'number') {
+            currentLocs[docSnap.id] = data.location;
+          }
+        });
+        setResponderLocations(currentLocs);
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, 'responder_locations', { silent: true })
+    );
+
+    const unsubAssets = onSnapshot(
+      doc(db, 'resources', 'map_assets'),
+      (snap) => {
+        if (snap.exists() && Array.isArray(snap.data().assets) && snap.data().assets.length > 0) {
+          setMapAssets(snap.data().assets as MapAsset[]);
+        } else if (userLocation) {
+          setMapAssets(buildDefaultMapAssets(userLocation.lat, userLocation.lng));
         }
-      });
-      setIncidents(records);
-    }, (error) => handleFirestoreError(error, OperationType.LIST, 'triage_records'));
-    return () => unsubscribe();
-  }, []);
+      },
+      () => {
+        // gracefully keep local defaults
+      }
+    );
 
-  useEffect(() => {
-    const qBroadcasts = query(collection(db, 'broadcasts'));
-    const unsubscribe = onSnapshot(qBroadcasts, (snapshot) => {
-      const records: any[] = [];
-      snapshot.forEach(doc => {
-        const data = doc.data();
-        // Check if broadcast has valid location coordinates
-        if (data.location && typeof data.location === 'object' && typeof data.location.lat === 'number') {
-          records.push({
-            id: doc.id,
-            pos: [data.location.lat, data.location.lng],
-            type: data.type || 'Broadcast',
-            severity: data.severity || 'Medium',
-            ...data
-          });
-        }
-      });
-      setBroadcasts(records);
-    }, (error) => handleFirestoreError(error, OperationType.LIST, 'broadcasts'));
-    return () => unsubscribe();
-  }, []);
+    return () => {
+      unsubInc();
+      unsubBdc();
+      unsubResp();
+      unsubAssets();
+    };
+  }, [isSandbox, userLocation?.lat, userLocation?.lng]);
 
-  useEffect(() => {
-    const qResp = query(collection(db, 'responder_locations'));
-    const unsubscribe = onSnapshot(qResp, (snapshot) => {
-      const currentLocs: Record<string, {lat: number, lng: number}> = {};
-      snapshot.forEach(docSnap => {
-         const data = docSnap.data();
-         if (data.location) {
-           currentLocs[docSnap.id] = data.location;
-         }
-      });
-      setResponderLocations(currentLocs);
-    }, (error) => handleFirestoreError(error, OperationType.LIST, 'responder_locations'));
-    
-    return () => unsubscribe();
-  }, []);
+  const mapCenter = useMemo<[number, number]>(() => {
+    if (userLocation) return [userLocation.lat, userLocation.lng];
+    if (incidents.length > 0) return incidents[0].pos;
+    if (mapAssets.length > 0) return [mapAssets[0].lat, mapAssets[0].lng];
+    return [18.5204, 73.8567];
+  }, [userLocation, incidents, mapAssets]);
+
+  const depots = mapAssets.filter((a) => a.kind === 'depot');
+  const safeZones = mapAssets.filter((a) => a.kind === 'safezone');
+
+  const tileUrl = isDark
+    ? 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png'
+    : 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png';
 
   return (
-      <div className="flex flex-col gap-4 relative w-full h-[500px] mt-4 rounded-xl overflow-hidden shadow-lg border border-text-muted/20">
-      
-      {/* Controls */}
-      <div className="absolute top-4 right-4 z-[400] flex flex-col gap-3 max-w-[200px] w-full max-h-[460px] overflow-y-auto">
-        <div className="flex flex-col gap-2 bg-background/90 backdrop-blur-sm p-3 rounded-xl border border-text-muted/20 shadow-md">
-          <label className="flex items-center gap-2 cursor-pointer transition-colors text-sm font-semibold">
-            <input type="checkbox" checked={showIncidents} onChange={e => setShowIncidents(e.target.checked)} className="accent-red-500 w-4 h-4"/>
-            <AlertCircle className="w-4 h-4 text-red-500" /> Incidents
-          </label>
-          {showIncidents && (
-            <select
-              value={incidentSeverityFilter}
-              onChange={e => setIncidentSeverityFilter(e.target.value)}
-              className="w-full bg-background border border-text-muted/20 text-text p-1.5 text-xs rounded outline-none"
-            >
-              <option value="All">All Severities</option>
-              <option value="Critical">Critical Only</option>
-              <option value="High">High Only</option>
-              <option value="Medium">Medium Only</option>
-              <option value="Low">Low Only</option>
-            </select>
-          )}
+    <div
+      className={cn(
+        'relative w-full h-[460px] rounded-2xl overflow-hidden shadow-lg border border-border-strong bg-surface-inset',
+        className
+      )}
+    >
+      {/* Floating Tactical Controls */}
+      <div className="absolute top-3 right-3 z-[400] flex flex-col items-end gap-2">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setRecenterTick((t) => t + 1)}
+            aria-label="Recenter map"
+            title="Recenter map on active sector"
+            className="p-2 rounded-xl bg-surface-elevated/95 backdrop-blur-md border border-border-strong text-text hover:text-accent shadow-md transition-colors cursor-pointer"
+          >
+            <Crosshair className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowFilters((v) => !v)}
+            aria-expanded={showFilters}
+            className="px-3 py-2 rounded-xl bg-surface-elevated/95 backdrop-blur-md border border-border-strong text-xs font-mono font-bold text-text hover:text-accent shadow-md inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+          >
+            <Layers className="w-4 h-4 text-accent" /> Layers
+          </button>
         </div>
 
-        <div className="bg-background/90 backdrop-blur-sm p-3 rounded-xl border border-text-muted/20 shadow-md">
-          <label className="flex items-center gap-2 cursor-pointer transition-colors text-sm font-semibold">
-            <input type="checkbox" checked={showBroadcasts} onChange={e => setShowBroadcasts(e.target.checked)} className="accent-blue-500 w-4 h-4"/>
-            <AlertCircle className="w-4 h-4 text-blue-500" /> Broadcasts
-          </label>
-        </div>
+        {showFilters && (
+          <div className="w-56 rounded-xl bg-surface-elevated/95 backdrop-blur-md border border-border-strong p-3 shadow-xl space-y-2.5 text-xs">
+            <div className="space-y-1.5">
+              <label className="flex items-center gap-2 cursor-pointer font-semibold text-text">
+                <input
+                  type="checkbox"
+                  checked={showIncidents}
+                  onChange={(e) => setShowIncidents(e.target.checked)}
+                  className="w-3.5 h-3.5"
+                />
+                <AlertCircle className="w-3.5 h-3.5 text-red-500" /> Incidents ({incidents.length})
+              </label>
+              {showIncidents && (
+                <select
+                  aria-label="Filter incidents by severity"
+                  value={incidentSeverityFilter}
+                  onChange={(e) => setIncidentSeverityFilter(e.target.value)}
+                  className="w-full glass-input py-1 px-2 text-[11px]"
+                >
+                  <option value="All">All Severities</option>
+                  <option value="Critical">ESI 1 · Critical</option>
+                  <option value="High">ESI 2 · High</option>
+                  <option value="Medium">ESI 3 · Medium</option>
+                  <option value="Low">ESI 4–5 · Low</option>
+                </select>
+              )}
+            </div>
 
-        <div className="flex flex-col gap-2 bg-background/90 backdrop-blur-sm p-3 rounded-xl border border-text-muted/20 shadow-md">
-          <label className="flex items-center gap-2 cursor-pointer transition-colors text-sm font-semibold">
-            <input type="checkbox" checked={showDepots} onChange={e => setShowDepots(e.target.checked)} className="accent-blue-500 w-4 h-4"/>
-            <Building2 className="w-4 h-4 text-blue-500" /> Depots
-          </label>
-          {showDepots && (
-            <select
-              value={depotTypeFilter}
-              onChange={e => setDepotTypeFilter(e.target.value)}
-              className="w-full bg-background border border-text-muted/20 text-text p-1.5 text-xs rounded outline-none"
-            >
-              <option value="All">All Types</option>
-              <option value="Medical">Medical</option>
-              <option value="Food">Food / Water</option>
-              <option value="Equipment">Equipment</option>
-            </select>
-          )}
-        </div>
+            <label className="flex items-center gap-2 cursor-pointer font-semibold text-text pt-1 border-t border-border">
+              <input
+                type="checkbox"
+                checked={showBroadcasts}
+                onChange={(e) => setShowBroadcasts(e.target.checked)}
+                className="w-3.5 h-3.5"
+              />
+              <Radio className="w-3.5 h-3.5 text-amber-500" /> Broadcasts ({broadcasts.length})
+            </label>
 
-        <div className="bg-background/90 backdrop-blur-sm p-3 rounded-xl border border-text-muted/20 shadow-md">
-          <label className="flex items-center gap-2 cursor-pointer transition-colors text-sm font-semibold">
-            <input type="checkbox" checked={showSafeZones} onChange={e => setShowSafeZones(e.target.checked)} className="accent-emerald-500 w-4 h-4"/>
-            <ShieldPlus className="w-4 h-4 text-emerald-500" /> Safe Zones
-          </label>
-        </div>
+            <div className="space-y-1.5 pt-1 border-t border-border">
+              <label className="flex items-center gap-2 cursor-pointer font-semibold text-text">
+                <input
+                  type="checkbox"
+                  checked={showDepots}
+                  onChange={(e) => setShowDepots(e.target.checked)}
+                  className="w-3.5 h-3.5"
+                />
+                <Building2 className="w-3.5 h-3.5 text-blue-500" /> Depots ({depots.length})
+              </label>
+              {showDepots && (
+                <select
+                  aria-label="Filter depots by type"
+                  value={depotTypeFilter}
+                  onChange={(e) => setDepotTypeFilter(e.target.value)}
+                  className="w-full glass-input py-1 px-2 text-[11px]"
+                >
+                  <option value="All">All Categories</option>
+                  <option value="Medical">Medical</option>
+                  <option value="Food">Food / Water</option>
+                  <option value="Equipment">Equipment</option>
+                </select>
+              )}
+            </div>
+
+            <label className="flex items-center gap-2 cursor-pointer font-semibold text-text pt-1 border-t border-border">
+              <input
+                type="checkbox"
+                checked={showSafeZones}
+                onChange={(e) => setShowSafeZones(e.target.checked)}
+                className="w-3.5 h-3.5"
+              />
+              <ShieldPlus className="w-3.5 h-3.5 text-emerald-500" /> Safe Zones ({safeZones.length})
+            </label>
+          </div>
+        )}
       </div>
 
-      <MapContainer center={[51.505, -0.09]} zoom={13} className="w-full h-full z-0 font-sans" attributionControl={false}>
-        <TileLayer
-          url="https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png"
-        />
-        
+      {/* Bottom Legend Pill */}
+      <div className="absolute bottom-3 left-3 z-[400] hidden sm:flex items-center gap-3 px-3 py-1.5 rounded-full bg-surface-elevated/90 backdrop-blur-md border border-border text-[10px] font-mono text-text-muted shadow-md">
+        <span className="inline-flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-red-600" /> ESI 1</span>
+        <span className="inline-flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-orange-500" /> ESI 2</span>
+        <span className="inline-flex items-center gap-1"><span className="w-2 h-2 rounded-sm bg-blue-600" /> Depot</span>
+        <span className="inline-flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-emerald-500" /> Safe Zone</span>
+      </div>
+
+      <MapContainer center={mapCenter} zoom={13} className="w-full h-full z-0 font-sans" attributionControl={false}>
+        <TileLayer key={isDark ? 'dark-tiles' : 'light-tiles'} url={tileUrl} />
+        <MapRecenterController center={mapCenter} trigger={recenterTick} />
+
         {showIncidents && (
-          <MarkerClusterGroup chunkedLoading maxClusterRadius={50}>
+          <MarkerClusterGroup chunkedLoading maxClusterRadius={48}>
             {incidents
-              .filter(inc => incidentSeverityFilter === 'All' || inc.severity === incidentSeverityFilter)
+              .filter((inc) => incidentSeverityFilter === 'All' || inc.severity === incidentSeverityFilter)
               .map((inc) => (
-              <Marker key={inc.id} position={inc.pos as [number, number]} icon={getIncidentIcon(inc.severity, inc.type, inc.esiScore)}>
-                <Popup>
-                  <div className="p-1 min-w-[120px]">
-                    <h3 className="font-bold text-red-600 mb-1 flex items-center gap-2"><AlertCircle className="w-4 h-4"/> Incident / Patient</h3>
-                    <p className="text-sm m-0"><strong>Type:</strong> {inc.type}</p>
-                    <p className="text-sm m-0"><strong>Severity:</strong> {inc.severity}</p>
-                    {inc.symptoms && <p className="text-xs m-0 mt-1 line-clamp-2"><strong>Notes:</strong> {inc.symptoms}</p>}
-                    {inc.assignedResponderId && (
-                      <p className="text-xs text-blue-600 font-bold mt-1">Assigned: {inc.assignedResponderId}</p>
-                    )}
-                    {inc.eta && (
-                      <p className="text-xs text-amber-600 font-bold mt-1">ETA: {inc.eta}</p>
-                    )}
-                    {onItemAction && (
-                      <button 
-                        onClick={() => onItemAction(inc.id, 'incident')}
-                        className="mt-2 w-full py-1 px-2 text-xs font-bold text-white bg-accent hover:bg-accent/80 rounded transition-colors"
-                      >
-                        {actionLabel || 'Action'}
-                      </button>
-                    )}
-                  </div>
-                </Popup>
-              </Marker>
-            ))}
+                <Marker key={inc.id} position={inc.pos} icon={getIncidentIcon(inc.severity, inc.type, inc.esiScore)}>
+                  <Popup>
+                    <div className="p-1 min-w-[165px] space-y-1">
+                      <h3 className="font-bold text-red-500 text-xs uppercase flex items-center gap-1.5">
+                        <AlertCircle className="w-3.5 h-3.5" /> ESI {inc.esiScore} · {inc.type}
+                      </h3>
+                      <p className="text-xs leading-snug line-clamp-2">{inc.symptoms}</p>
+                      <p className="text-[11px] opacity-80">
+                        Status: <strong>{inc.status}</strong>
+                        {inc.eta ? ` · ETA ${inc.eta}` : ''}
+                      </p>
+                      {onItemAction && (
+                        <button
+                          type="button"
+                          onClick={() => onItemAction(inc.id, 'incident')}
+                          className="mt-2 w-full py-1.5 px-2.5 text-[11px] font-bold text-accent-fg bg-accent hover:brightness-110 rounded-lg transition-all cursor-pointer"
+                        >
+                          {actionLabel || 'Inspect Case'}
+                        </button>
+                      )}
+                    </div>
+                  </Popup>
+                </Marker>
+              ))}
           </MarkerClusterGroup>
         )}
 
         {showBroadcasts && (
-          <MarkerClusterGroup chunkedLoading maxClusterRadius={50}>
+          <MarkerClusterGroup chunkedLoading maxClusterRadius={48}>
             {broadcasts.map((b) => (
-              <Marker key={b.id} position={b.pos as [number, number]} icon={getIncidentIcon(b.severity, 'B')}>
+              <Marker key={b.id} position={b.pos} icon={getIncidentIcon(b.severity, 'B')}>
                 <Popup>
-                  <div className="p-1 min-w-[120px]">
-                    <h3 className="font-bold text-blue-600 mb-1 flex items-center gap-2"><AlertCircle className="w-4 h-4"/> Broadcast</h3>
-                    <p className="text-sm m-0"><strong>Type:</strong> {b.type}</p>
-                    <p className="text-sm m-0"><strong>Severity:</strong> {b.severity}</p>
-                    {b.message && <p className="text-xs mt-1 text-text-muted bg-text-muted/10 p-1 rounded border overflow-hidden text-ellipsis line-clamp-3">{b.message}</p>}
+                  <div className="p-1 min-w-[160px] space-y-1">
+                    <h3 className="font-bold text-amber-500 text-xs uppercase flex items-center gap-1.5">
+                      <Radio className="w-3.5 h-3.5" /> {b.type}
+                    </h3>
+                    <p className="text-[11px]">Severity: <strong>{b.severity}</strong></p>
+                    {b.message && <p className="text-xs opacity-85 line-clamp-3">{b.message}</p>}
                     {onItemAction && (
-                      <button 
+                      <button
+                        type="button"
                         onClick={() => onItemAction(b.id, 'broadcast')}
-                        className="mt-2 w-full py-1 px-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded transition-colors"
+                        className="mt-1.5 w-full py-1.5 px-2 text-[11px] font-bold text-white bg-amber-600 hover:bg-amber-700 rounded-lg cursor-pointer"
                       >
-                        {actionLabel || 'Details'}
+                        {actionLabel || 'View Broadcast'}
                       </button>
                     )}
                   </div>
@@ -331,48 +443,65 @@ export function MapView({ onItemAction, actionLabel, className }: MapViewProps =
         )}
 
         {incidents.map((inc) => {
-           if ((inc.status !== 'Dispatched' && inc.status !== 'En Route') || !inc.assignedResponderId) return null;
-           const loc = responderLocations[inc.assignedResponderId];
-           if (!loc) return null;
-           
-           return (
-             <Marker key={`resp-${inc.assignedResponderId}-${inc.id}`} position={[loc.lat, loc.lng]} icon={getResponderIcon()}>
-               <Popup>
-                 <div className="p-1 min-w-[120px]">
-                   <h3 className="font-bold text-blue-600 mb-1 flex items-center gap-2"><LocateFixed className="w-4 h-4"/> Responder</h3>
-                   <p className="text-sm m-0"><strong>ID:</strong> {inc.assignedResponderId}</p>
-                   {inc.eta && <p className="text-sm m-0 text-amber-600 font-bold"><strong>ETA:</strong> {inc.eta}</p>}
-                   <p className="text-xs text-text-muted mt-1">En route to incident</p>
-                 </div>
-               </Popup>
-             </Marker>
-           );
+          if ((inc.status !== 'Dispatched' && inc.status !== 'En Route') || !inc.assignedResponderId) return null;
+          const loc = responderLocations[inc.assignedResponderId];
+          if (!loc) return null;
+          return (
+            <Marker key={`resp-${inc.assignedResponderId}-${inc.id}`} position={[loc.lat, loc.lng]} icon={getResponderIcon()}>
+              <Popup>
+                <div className="p-1 min-w-[140px] space-y-1">
+                  <h3 className="font-bold text-sky-500 text-xs flex items-center gap-1.5">
+                    <LocateFixed className="w-3.5 h-3.5" /> Responder En Route
+                  </h3>
+                  <p className="text-xs">{inc.assignedResponderName || inc.assignedResponderId}</p>
+                  {inc.eta && <p className="text-xs font-bold text-amber-500">ETA: {inc.eta}</p>}
+                </div>
+              </Popup>
+            </Marker>
+          );
         })}
 
-        {showDepots && INITIAL_DEPOTS
-          .filter(dep => depotTypeFilter === 'All' || dep.type === depotTypeFilter)
-          .map((dep) => (
-          <Marker key={dep.id} position={dep.pos as [number, number]} icon={getDepotIcon(dep.type)}>
-            <Popup>
-              <div className="p-1 min-w-[120px]">
-                <h3 className="font-bold text-blue-600 mb-1 flex items-center gap-2"><Building2 className="w-4 h-4"/> Supply Depot</h3>
-                <p className="text-sm m-0"><strong>Name:</strong> {dep.name}</p>
-                <p className="text-sm m-0"><strong>Type:</strong> {dep.type}</p>
-              </div>
-            </Popup>
-          </Marker>
-        ))}
+        {showDepots &&
+          depots
+            .filter((dep) => depotTypeFilter === 'All' || dep.category === depotTypeFilter)
+            .map((dep) => (
+              <Marker key={dep.id} position={[dep.lat, dep.lng]} icon={getDepotIcon(dep.category || 'MED')}>
+                <Popup>
+                  <div className="p-1 min-w-[155px] space-y-1">
+                    <h3 className="font-bold text-blue-500 text-xs flex items-center gap-1.5">
+                      <Building2 className="w-3.5 h-3.5" /> {dep.name}
+                    </h3>
+                    <p className="text-xs">Type: <strong>{dep.category || 'Supply'}</strong></p>
+                    {dep.capacity && <p className="text-[11px] opacity-85">{dep.capacity}</p>}
+                    {dep.contact && <p className="text-[10px] font-mono opacity-75">{dep.contact}</p>}
+                    {onItemAction && (
+                      <button
+                        type="button"
+                        onClick={() => onItemAction(dep.id, 'asset')}
+                        className="mt-1.5 w-full py-1 px-2 text-[11px] font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer"
+                      >
+                        Depot Details
+                      </button>
+                    )}
+                  </div>
+                </Popup>
+              </Marker>
+            ))}
 
-        {showSafeZones && INITIAL_SAFEZONES.map((sz) => (
-          <Marker key={sz.id} position={sz.pos as [number, number]} icon={getSafeZoneIcon()}>
-            <Popup>
-              <div className="p-1 min-w-[120px]">
-                <h3 className="font-bold text-emerald-600 mb-1 flex items-center gap-2"><ShieldPlus className="w-4 h-4"/> Safe Zone</h3>
-                <p className="text-sm m-0"><strong>Name:</strong> {sz.name}</p>
-              </div>
-            </Popup>
-          </Marker>
-        ))}
+        {showSafeZones &&
+          safeZones.map((sz) => (
+            <Marker key={sz.id} position={[sz.lat, sz.lng]} icon={getSafeZoneIcon()}>
+              <Popup>
+                <div className="p-1 min-w-[150px] space-y-1">
+                  <h3 className="font-bold text-emerald-500 text-xs flex items-center gap-1.5">
+                    <ShieldPlus className="w-3.5 h-3.5" /> {sz.name}
+                  </h3>
+                  {sz.capacity && <p className="text-xs">{sz.capacity}</p>}
+                  {sz.contact && <p className="text-[10px] font-mono opacity-75">{sz.contact}</p>}
+                </div>
+              </Popup>
+            </Marker>
+          ))}
       </MapContainer>
     </div>
   );

@@ -119,6 +119,12 @@ describe('firestore.rules', () => {
 
     await assertSucceeds(updateDoc(doc(verifiedNgoDb, 'broadcasts', 'b1'), { severity: 'High' }));
     await assertSucceeds(setDoc(doc(verifiedNgoDb, 'resources', 'ngo_hq'), { bloodLevel: 75 }, { merge: true }));
+    await assertSucceeds(setDoc(doc(verifiedNgoDb, 'resources', 'map_assets'), { assets: [] }, { merge: true }));
+
+    // Only admins may modify global system_config
+    const adminDb = testEnv.authenticatedContext('admin1', { admin: true }).firestore();
+    await assertFails(setDoc(doc(verifiedNgoDb, 'resources', 'system_config'), { triageStrictness: 'Strict' }));
+    await assertSucceeds(setDoc(doc(adminDb, 'resources', 'system_config'), { triageStrictness: 'Strict' }));
 
     // Verified doctor may only toggle their own uid in acceptedBy
     await assertSucceeds(updateDoc(doc(verifiedDocDb, 'broadcasts', 'b1'), { acceptedBy: arrayUnion('docVerified') }));

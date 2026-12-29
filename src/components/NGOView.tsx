@@ -1,60 +1,134 @@
 import React, { useState, useEffect } from 'react';
 import { NeuCard } from './NeuCard';
 import { NeuButton } from './NeuButton';
-import { CloudUpload, Activity, Package, CheckCircle2, Map as MapIcon, History, RefreshCcw, AlertTriangle, PhoneCall } from 'lucide-react';
+import { ModalDialog } from './ModalDialog';
+import {
+  CloudUpload,
+  Activity,
+  Package,
+  CheckCircle2,
+  Map as MapIcon,
+  History,
+  RefreshCcw,
+  AlertTriangle,
+  Radio,
+  Download,
+  Plus,
+  Trash2,
+  Copy,
+  Check,
+  MapPin,
+} from 'lucide-react';
 import { motion } from 'motion/react';
 import { doc, onSnapshot, setDoc, collection, query, where, orderBy, limit } from 'firebase/firestore';
 import { db, auth } from '../lib/firebase';
 import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
-import { Radio, AlertCircle, Info } from 'lucide-react';
+import { showToast } from '../lib/toast';
 import { MapView } from './MapView';
+import { buildDefaultMapAssets, subscribeSandbox, updateSandbox } from '../lib/localDemoStore';
+import { formatRelativeTime } from '../lib/geo';
+import type { EmergencyBroadcast, MapAsset, OperationLogEntry, PatientRecord } from '../types';
 
-export function NGOView() {
+interface NGOViewProps {
+  patients: PatientRecord[];
+  canManage?: boolean;
+  userLocation?: { lat: number; lng: number } | null;
+  isSandbox?: boolean;
+}
+
+function downloadFile(filename: string, content: string, mime: string) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+export function NGOView({
+  patients,
+  canManage = true,
+  userLocation,
+  isSandbox = false,
+}: NGOViewProps) {
   const [syncProgress, setSyncProgress] = useState(0);
   const [syncing, setSyncing] = useState(false);
+  const [lastPacket, setLastPacket] = useState<{ json: string; bytes: number } | null>(null);
+  const [copiedPacket, setCopiedPacket] = useState(false);
 
-  const [bloodLevel, setBloodLevel] = useState(15);
-  const [oxygenLevel, setOxygenLevel] = useState(55);
-  const [rationsLevel, setRationsLevel] = useState(85);
+  const [bloodLevel, setBloodLevel] = useState(22);
+  const [oxygenLevel, setOxygenLevel] = useState(64);
+  const [rationsLevel, setRationsLevel] = useState(84);
 
-  const [showIncidents, setShowIncidents] = useState(true);
-  const [showDepots, setShowDepots] = useState(true);
-  const [showSafeZones, setShowSafeZones] = useState(true);
   const [dbSyncStatus, setDbSyncStatus] = useState<'synced' | 'syncing' | 'error'>('synced');
-  const [activeSelection, setActiveSelection] = useState<string | null>(null);
-  const [showDepotModal, setShowDepotModal] = useState(false);
-  const [resourceDetail, setResourceDetail] = useState<{name: string, value: number} | null>(null);
-  const [criticalAlert, setCriticalAlert] = useState<string | null>(null);
+  const [operationLogs, setOperationLogs] = useState<OperationLogEntry[]>([]);
+  const [showAllLogs, setShowAllLogs] = useState(false);
+  const [mapAssets, setMapAssets] = useState<MapAsset[]>(() =>
+    buildDefaultMapAssets(userLocation?.lat, userLocation?.lng)
+  );
+  const [selectedAsset, setSelectedAsset] = useState<MapAsset | null>(null);
+  const [resourceDetail, setResourceDetail] = useState<{ name: string; value: number } | null>(null);
 
+  // Broadcast Modal state
   const [showBroadcastModal, setShowBroadcastModal] = useState(false);
-  const [broadcastType, setBroadcastType] = useState('Medical');
-  const [broadcastSeverity, setBroadcastSeverity] = useState<'Low' | 'Medium' | 'High' | 'Critical'>('Critical');
+  const [broadcastType, setBroadcastType] = useState('Medical Supply Drop');
+  const [broadcastMessage, setBroadcastMessage] = useState('');
+  const [broadcastSeverity, setBroadcastSeverity] = useState<'Low' | 'Medium' | 'High' | 'Critical'>('High');
+  const [attachGps, setAttachGps] = useState(true);
   const [sendingBroadcast, setSendingBroadcast] = useState(false);
-  const [criticalIncidents, setCriticalIncidents] = useState<any[]>([]);
+  const [criticalIncidents, setCriticalIncidents] = useState<EmergencyBroadcast[]>([]);
 
-  const handleInspectResource = (name: string, value: number) => {
-    if (value < 25) {
-      setCriticalAlert(name);
-      setTimeout(() => setCriticalAlert(null), 4000);
-    } else {
-      setResourceDetail({ name, value });
-    }
-  };
+  // Add Map Asset Modal state
+  const [showAddAssetModal, setShowAddAssetModal] = useState(false);
+  const [assetKind, setAssetKind] = useState<'depot' | 'safezone'>('depot');
+  const [assetName, setAssetName] = useState('');
+  const [assetCategory, setAssetCategory] = useState<'Medical' | 'Food' | 'Equipment' | 'Shelter'>('Medical');
+  const [assetCapacity, setAssetCapacity] = useState('');
+  const [assetContact, setAssetContact] = useState('');
 
   useEffect(() => {
-    const unsub = onSnapshot(doc(db, 'resources', 'ngo_hq'), (docSnap) => {
-      if (docSnap.exists()) {
-        const data = docSnap.data();
-        if (typeof data.bloodLevel === 'number') setBloodLevel(data.bloodLevel);
-        if (typeof data.oxygenLevel === 'number') setOxygenLevel(data.oxygenLevel);
-        if (typeof data.rationsLevel === 'number') setRationsLevel(data.rationsLevel);
+    if (isSandbox) {
+      return subscribeSandbox((s) => {
+        setBloodLevel(s.resources.bloodLevel);
+        setOxygenLevel(s.resources.oxygenLevel);
+        setRationsLevel(s.resources.rationsLevel);
+        setOperationLogs(s.operationLogs);
+        setMapAssets(s.mapAssets);
+        setCriticalIncidents(s.broadcasts.filter((b) => b.severity === 'Critical').slice(0, 3));
         setDbSyncStatus('synced');
+      });
+    }
+
+    const unsubRes = onSnapshot(
+      doc(db, 'resources', 'ngo_hq'),
+      (docSnap) => {
+        if (docSnap.exists()) {
+          const data = docSnap.data();
+          if (typeof data.bloodLevel === 'number') setBloodLevel(data.bloodLevel);
+          if (typeof data.oxygenLevel === 'number') setOxygenLevel(data.oxygenLevel);
+          if (typeof data.rationsLevel === 'number') setRationsLevel(data.rationsLevel);
+          if (Array.isArray(data.operationLogs)) setOperationLogs(data.operationLogs as OperationLogEntry[]);
+          setDbSyncStatus('synced');
+        }
+      },
+      (error) => {
+        setDbSyncStatus('error');
+        handleFirestoreError(error, OperationType.GET, 'resources/ngo_hq', { silent: true });
       }
-    }, (error) => {
-      console.error('Firestore Error:', error);
-      setDbSyncStatus('error');
-      handleFirestoreError(error, OperationType.GET, 'resources/ngo_hq');
-    });
+    );
+
+    const unsubAssets = onSnapshot(
+      doc(db, 'resources', 'map_assets'),
+      (docSnap) => {
+        if (docSnap.exists() && Array.isArray(docSnap.data().assets)) {
+          setMapAssets(docSnap.data().assets as MapAsset[]);
+        }
+      },
+      () => {
+        // fallback defaults
+      }
+    );
 
     const q = query(
       collection(db, 'broadcasts'),
@@ -62,466 +136,808 @@ export function NGOView() {
       orderBy('timestamp', 'desc'),
       limit(3)
     );
-    const unsubBroadcasts = onSnapshot(q, (snapshot) => {
-      const incidents: any[] = [];
-      snapshot.forEach((docSnap) => {
-        incidents.push({ id: docSnap.id, ...docSnap.data() });
-      });
-      setCriticalIncidents(incidents);
-    }, (error) => handleFirestoreError(error, OperationType.LIST, 'broadcasts'));
+    const unsubBroadcasts = onSnapshot(
+      q,
+      (snapshot) => {
+        const list: EmergencyBroadcast[] = [];
+        snapshot.forEach((docSnap) => {
+          list.push({ ...(docSnap.data() as EmergencyBroadcast), id: docSnap.id });
+        });
+        setCriticalIncidents(list);
+      },
+      (error) => handleFirestoreError(error, OperationType.LIST, 'broadcasts', { silent: true })
+    );
 
     return () => {
-      unsub();
+      unsubRes();
+      unsubAssets();
       unsubBroadcasts();
     };
-  }, []);
+  }, [isSandbox]);
+
+  const appendLog = async (entry: Omit<OperationLogEntry, 'id' | 'timestamp'>) => {
+    const newEntry: OperationLogEntry = {
+      ...entry,
+      id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      timestamp: Date.now(),
+    };
+    const nextLogs = [newEntry, ...operationLogs].slice(0, 25);
+    setOperationLogs(nextLogs);
+
+    if (isSandbox) {
+      updateSandbox((prev) => ({ ...prev, operationLogs: [newEntry, ...prev.operationLogs].slice(0, 25) }));
+      return;
+    }
+
+    if (canManage) {
+      await setDoc(doc(db, 'resources', 'ngo_hq'), { operationLogs: nextLogs }, { merge: true }).catch(() => {});
+    }
+  };
 
   const handleResourceChange = (key: 'bloodLevel' | 'oxygenLevel' | 'rationsLevel', val: number) => {
-    if (key === 'bloodLevel') setBloodLevel(val);
-    if (key === 'oxygenLevel') setOxygenLevel(val);
-    if (key === 'rationsLevel') setRationsLevel(val);
-    
+    if (!canManage) {
+      showToast({
+        title: 'Verification required',
+        description: 'Admin verification is required to modify NGO supply levels.',
+        tone: 'warning',
+      });
+      return;
+    }
+
+    const clamped = Math.min(100, Math.max(0, Math.round(val)));
+    if (key === 'bloodLevel') setBloodLevel(clamped);
+    if (key === 'oxygenLevel') setOxygenLevel(clamped);
+    if (key === 'rationsLevel') setRationsLevel(clamped);
+
+    if (isSandbox) {
+      updateSandbox((prev) => ({
+        ...prev,
+        resources: { ...prev.resources, [key]: clamped },
+      }));
+      return;
+    }
+
     setDbSyncStatus('syncing');
-    setDoc(doc(db, 'resources', 'ngo_hq'), { [key]: val }, { merge: true })
+    setDoc(doc(db, 'resources', 'ngo_hq'), { [key]: clamped }, { merge: true })
+      .then(() => setDbSyncStatus('synced'))
       .catch((error) => {
         setDbSyncStatus('error');
-        handleFirestoreError(error, OperationType.WRITE, 'resources/ngo_hq');
+        const info = handleFirestoreError(error, OperationType.WRITE, 'resources/ngo_hq');
+        showToast({ title: 'Inventory update failed', description: info.friendlyMessage, tone: 'error' });
       });
   };
 
-  const getResourceStatus = (level: number) => {
-    if (level < 25) return { text: 'Critical', color: 'text-red-500', bg: 'bg-red-500' };
-    if (level < 75) return { text: 'Stable', color: 'text-accent', bg: 'bg-accent' };
-    return { text: 'Abundant', color: 'text-text-muted', bg: 'bg-text-muted' };
+  const runSatelliteFailoverSync = async () => {
+    if (syncing) return;
+    setSyncing(true);
+    setSyncProgress(15);
+
+    // Build an authentic <= 1 KB compressed emergency telemetry packet
+    const criticalList = patients
+      .filter((p) => p.esiScore <= 2 && p.status !== 'Resolved')
+      .slice(0, 5)
+      .map((p) => ({
+        i: p.id.slice(0, 6),
+        e: p.esiScore,
+        s: p.status[0],
+        g: p.location ? [Number(p.location.lat.toFixed(3)), Number(p.location.lng.toFixed(3))] : null,
+      }));
+
+    const packetObj = {
+      v: 2,
+      ts: Math.floor(Date.now() / 1000),
+      inv: { b: bloodLevel, o: oxygenLevel, r: rationsLevel },
+      tot: patients.length,
+      crit: criticalList,
+    };
+
+    const json = JSON.stringify(packetObj);
+    const bytes = new TextEncoder().encode(json).length;
+
+    await new Promise((r) => setTimeout(r, 350));
+    setSyncProgress(65);
+    await new Promise((r) => setTimeout(r, 350));
+    setSyncProgress(100);
+    setLastPacket({ json, bytes });
+
+    await appendLog({
+      code: `SAT-${String(operationLogs.length + 1).padStart(2, '0')}`,
+      category: 'SYNC',
+      message: `Satellite failover packet compiled (${bytes} B / 1024 B) — ${criticalList.length} critical beacons.`,
+      actor: 'NGO HQ',
+    });
+
+    showToast({
+      title: '1KB Satellite Packet Ready',
+      description: `Serialized ${bytes} bytes (${Math.round((bytes / 1024) * 100)}% of 1KB burst budget).`,
+      tone: 'success',
+    });
+
+    setTimeout(() => {
+      setSyncing(false);
+      setSyncProgress(0);
+    }, 1200);
   };
 
-  const ResourceBlock = ({ name, value, onChange, onInspect }: { name: string; value: number; onChange: (v: number) => void; onInspect: () => void }) => {
-    const status = getResourceStatus(value);
-    
-    return (
-      <div>
-        <div className="flex justify-between text-xs uppercase tracking-widest font-sans text-text-muted mb-3 items-center">
-          <span className="cursor-pointer hover:text-accent font-bold transition-colors" onClick={onInspect}>{name} <span className="underline ml-1 opacity-50 font-normal">View</span></span>
-          <span className={`${status.color} font-bold`}>{status.text}</span>
-        </div>
-        <div className="bg-background/50 border border-text-muted/10 h-1.5 w-full relative rounded-full overflow-hidden">
-          <div className={`absolute top-0 left-0 h-full ${status.bg} transition-all duration-300`} style={{ width: `${value}%` }} />
-        </div>
-        <div className="mt-2 flex items-center justify-between">
-          <div className="text-4xl font-bold font-mono text-text cursor-pointer hover:text-accent transition-colors" onClick={onInspect}>
-            {value}<span className="text-sm text-text-muted ml-1 font-sans font-normal">%</span>
-          </div>
-          <input 
-            type="number" 
-            value={value} 
-            onChange={(e) => onChange(e.target.value ? Math.min(100, Math.max(0, Number(e.target.value))) : 0)}
-            className="w-20 bg-background border border-text-muted/20 text-text font-mono text-center py-2 rounded-md outline-none focus:border-accent text-sm tracking-widest transition-colors"
-            min="0"
-            max="100"
-          />
-        </div>
-      </div>
-    );
-  };
-
-  useEffect(() => {
-    if (syncing) {
-      const interval = setInterval(() => {
-        setSyncProgress((prev) => {
-          if (prev >= 100) {
-            clearInterval(interval);
-            setTimeout(() => {
-              setSyncing(false);
-              setSyncProgress(0);
-            }, 2000);
-            return 100;
-          }
-          return prev + 5;
-        });
-      }, 500);
-      return () => clearInterval(interval);
-    }
-  }, [syncing]);
-
-  const handleBroadcast = async () => {
-    if (!broadcastType) return;
+  const handleBroadcast = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!broadcastType.trim()) return;
     setSendingBroadcast(true);
+
+    const id = `ngo_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const payload: EmergencyBroadcast = {
+      id,
+      type: broadcastType.trim(),
+      message: broadcastMessage.trim() || `${broadcastType} alert issued by NGO Logistics.`,
+      severity: broadcastSeverity,
+      timestamp: Date.now(),
+      senderId: isSandbox ? 'ngo_hq' : auth.currentUser?.uid || 'NGO',
+      senderName: 'NGO Relief Command',
+      ...(attachGps && userLocation ? { location: userLocation } : {}),
+    };
+
     try {
-      const id = Date.now().toString(36) + Math.random().toString(36).substr(2);
-      await setDoc(doc(collection(db, 'broadcasts'), id), {
-        id,
-        type: broadcastType,
-        severity: broadcastSeverity,
-        timestamp: Date.now(),
-        senderId: auth.currentUser?.uid || 'Unknown'
+      if (isSandbox) {
+        updateSandbox((prev) => ({
+          ...prev,
+          broadcasts: [payload, ...prev.broadcasts],
+        }));
+      } else {
+        await setDoc(doc(collection(db, 'broadcasts'), id), payload);
+      }
+
+      await appendLog({
+        code: 'BDC-TX',
+        category: 'BROADCAST',
+        message: `Issued ${broadcastSeverity} broadcast: ${payload.type}`,
+        actor: 'NGO Command',
       });
+
       setShowBroadcastModal(false);
+      setBroadcastMessage('');
+      showToast({ title: 'Emergency Broadcast Transmitted', tone: 'success' });
     } catch (error) {
-      console.error('Firestore Error:', error);
-      alert('Failed to send broadcast');
+      const info = handleFirestoreError(error, OperationType.WRITE, 'broadcasts');
+      showToast({ title: 'Broadcast failed', description: info.friendlyMessage, tone: 'error' });
     } finally {
       setSendingBroadcast(false);
     }
   };
 
-  const criticalResources = [];
-  if (bloodLevel < 25) criticalResources.push("Universal Blood (O-)");
-  if (oxygenLevel < 25) criticalResources.push("Oxygen Tanks");
-  if (rationsLevel < 25) criticalResources.push("Field Rations");
+  const handleAddMapAsset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canManage || !assetName.trim()) return;
+
+    const baseLat = userLocation?.lat ?? 18.5204;
+    const baseLng = userLocation?.lng ?? 73.8567;
+    const newAsset: MapAsset = {
+      id: `${assetKind}_${Date.now().toString(36)}`,
+      kind: assetKind,
+      name: assetName.trim(),
+      category: assetKind === 'safezone' ? 'Shelter' : assetCategory,
+      lat: Number((baseLat + (Math.random() - 0.5) * 0.014).toFixed(5)),
+      lng: Number((baseLng + (Math.random() - 0.5) * 0.014).toFixed(5)),
+      capacity: assetCapacity.trim() || 'Operational',
+      status: 'Operational',
+      contact: assetContact.trim() || 'VHF Channel 4',
+      updatedAt: Date.now(),
+    };
+
+    const nextAssets = [...mapAssets, newAsset];
+    setMapAssets(nextAssets);
+
+    try {
+      if (isSandbox) {
+        updateSandbox((prev) => ({ ...prev, mapAssets: nextAssets }));
+      } else {
+        await setDoc(doc(db, 'resources', 'map_assets'), { assets: nextAssets }, { merge: true });
+      }
+      await appendLog({
+        code: 'MAP-ADD',
+        category: 'RESOURCE',
+        message: `Registered ${assetKind === 'depot' ? 'Supply Depot' : 'Safe Zone'}: ${newAsset.name}.`,
+        actor: 'NGO Logistics',
+      });
+      setAssetName('');
+      setAssetCapacity('');
+      setAssetContact('');
+      setShowAddAssetModal(false);
+      showToast({ title: `${newAsset.name} pinned on tactical map`, tone: 'success' });
+    } catch (err) {
+      const info = handleFirestoreError(err, OperationType.WRITE, 'resources/map_assets');
+      showToast({ title: 'Could not save map asset', description: info.friendlyMessage, tone: 'error' });
+    }
+  };
+
+  const handleRemoveAsset = async (assetId: string) => {
+    if (!canManage) return;
+    const nextAssets = mapAssets.filter((a) => a.id !== assetId);
+    setMapAssets(nextAssets);
+    setSelectedAsset(null);
+    if (isSandbox) {
+      updateSandbox((prev) => ({ ...prev, mapAssets: nextAssets }));
+    } else {
+      await setDoc(doc(db, 'resources', 'map_assets'), { assets: nextAssets }, { merge: true }).catch(() => {});
+    }
+    showToast({ title: 'Map asset removed', tone: 'info' });
+  };
+
+  const handleExportCsv = () => {
+    const header = ['ID', 'Timestamp', 'ESI', 'Specialty', 'Status', 'Latitude', 'Longitude', 'Symptoms'];
+    const rows = patients.map((p) => [
+      p.id,
+      new Date(p.timestamp).toISOString(),
+      p.esiScore,
+      `"${(p.specialty || '').replace(/"/g, '""')}"`,
+      p.status,
+      p.location?.lat ?? '',
+      p.location?.lng ?? '',
+      `"${p.symptoms.replace(/"/g, '""').replace(/\r?\n/g, ' ')}"`,
+    ]);
+    downloadFile(
+      `citadel-incidents-${new Date().toISOString().slice(0, 10)}.csv`,
+      [header.join(','), ...rows.map((r) => r.join(','))].join('\n'),
+      'text/csv;charset=utf-8;'
+    );
+    showToast({ title: 'Exported Incidents CSV', description: `${patients.length} record(s) exported.`, tone: 'success' });
+  };
+
+  const handleExportGeoJson = () => {
+    const features = [
+      ...patients
+        .filter((p) => p.location)
+        .map((p) => ({
+          type: 'Feature',
+          geometry: { type: 'Point', coordinates: [p.location!.lng, p.location!.lat] },
+          properties: {
+            kind: 'incident',
+            id: p.id,
+            esiScore: p.esiScore,
+            specialty: p.specialty,
+            status: p.status,
+            symptoms: p.symptoms,
+          },
+        })),
+      ...mapAssets.map((a) => ({
+        type: 'Feature',
+        geometry: { type: 'Point', coordinates: [a.lng, a.lat] },
+        properties: {
+          kind: a.kind,
+          id: a.id,
+          name: a.name,
+          category: a.category,
+          capacity: a.capacity,
+        },
+      })),
+    ];
+
+    downloadFile(
+      `citadel-tactical-${new Date().toISOString().slice(0, 10)}.geojson`,
+      JSON.stringify({ type: 'FeatureCollection', features }, null, 2),
+      'application/geo+json;charset=utf-8;'
+    );
+    showToast({ title: 'Exported GeoJSON Layer', description: `${features.length} map feature(s) exported.`, tone: 'success' });
+  };
+
+  const getResourceStatus = (level: number) => {
+    if (level < 25) return { text: 'Critical', color: 'text-red-500', bg: 'bg-red-500' };
+    if (level < 70) return { text: 'Moderate', color: 'text-amber-500', bg: 'bg-amber-500' };
+    return { text: 'Optimal', color: 'text-emerald-500', bg: 'bg-emerald-500' };
+  };
+
+  const criticalResources: string[] = [];
+  if (bloodLevel < 25) criticalResources.push('Universal Blood (O-)');
+  if (oxygenLevel < 25) criticalResources.push('Oxygen Cylinders');
+  if (rationsLevel < 25) criticalResources.push('Field Rations & Water');
+
+  const visibleLogs = showAllLogs ? operationLogs : operationLogs.slice(0, 5);
 
   return (
-    <div className="max-w-xl mx-auto p-4 flex flex-col gap-6">
+    <div className="max-w-6xl mx-auto py-2 space-y-6">
+      {/* Critical Depletion Banner */}
       {criticalResources.length > 0 && (
-        <div className="flex flex-col gap-3">
-          {criticalResources.map((resource) => (
-            <motion.div 
-              key={resource}
-              initial={{ opacity: 0, y: -20, scale: 0.95 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              className="bg-red-600 border-2 border-red-400 p-4 rounded-lg shadow-[0_0_20px_rgba(220,38,38,0.6)] flex items-center gap-4 z-50 relative overflow-hidden"
-            >
-              <div className="absolute inset-0 bg-red-400/20 animate-ping opacity-20" style={{ animationDuration: '2s' }}></div>
-              <AlertTriangle className="w-8 h-8 text-white shrink-0 mt-0.5 animate-pulse relative z-10" />
-              <div className="relative z-10">
-                <h4 className="font-mono font-bold tracking-widest text-lg text-white uppercase">CRITICAL DEPLETION ALERT</h4>
-                <p className="text-sm font-sans mt-0.5 text-white/90 font-bold">
-                  {resource} levels have fallen critically low (below 25%). Immediate resupply required!
-                </p>
-              </div>
-            </motion.div>
-          ))}
-        </div>
-      )}
-
-      {criticalIncidents.length > 0 && (
-        <div className="flex flex-col gap-3">
-          {criticalIncidents.map((incident) => (
-            <motion.div 
-              key={incident.id}
-              initial={{ opacity: 0, y: -20, scale: 0.95 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              className="bg-red-600/10 border-l-4 border-red-600 p-4 rounded-r-lg shadow-sm flex items-start gap-4"
-            >
-              <AlertTriangle className="w-6 h-6 text-red-600 shrink-0 mt-0.5 animate-pulse" />
-              <div>
-                <h4 className="font-mono font-bold tracking-widest text-sm text-red-600 uppercase">Critical Incident: {incident.type}</h4>
-                <p className="text-xs font-sans mt-1 text-text">
-                  A critical {incident.type.toLowerCase()} has been reported. Immediate action required.
-                </p>
-                <div className="text-[10px] text-text-muted mt-2 font-mono">
-                  {new Date(incident.timestamp).toLocaleTimeString()}
-                </div>
-              </div>
-            </motion.div>
-          ))}
-        </div>
-      )}
-
-      <div className="flex justify-between items-center border-b border-text-muted/10 pb-4 mb-2">
-        <h1 className="text-4xl font-serif text-text font-bold tracking-tight px-2 flex items-center gap-4">
-          <Activity className="text-accent w-8 h-8" /> Logistics Hub
-        </h1>
-        <NeuButton variant="primary" onClick={() => setShowBroadcastModal(true)} className="flex items-center gap-2">
-          <Radio className="w-4 h-4" /> Broadcast
-        </NeuButton>
-      </div>
-
-      <NeuCard>
-        <h3 className="font-serif text-2xl font-bold text-text flex items-center gap-3 mb-8">
-          <CloudUpload className="text-accent w-6 h-6" /> Satellite Failover Sync
-        </h3>
-        
-        <div className="bg-background/50 border border-text-muted/10 h-2 w-full relative mb-4 rounded-full overflow-hidden">
-          <motion.div 
-            className="absolute top-0 left-0 h-full bg-accent"
-            initial={{ width: 0 }}
-            animate={{ width: `${syncProgress}%` }}
-            transition={{ ease: 'linear' }}
-          />
-        </div>
-        
-        <div className="flex justify-between items-center text-xs tracking-widest font-mono uppercase text-text-muted mb-8 font-bold">
-          <span>{syncProgress}% Synchronized</span>
-          <span>1KB Constraint Mode</span>
-        </div>
-
-        <NeuButton 
-          active={syncProgress > 0 && syncProgress < 100}
-          className="w-full justify-center font-bold disabled:opacity-50"
-          onClick={() => setSyncing(true)}
-          disabled={syncing}
+        <motion.div
+          initial={{ opacity: 0, y: -10 }}
+          animate={{ opacity: 1, y: 0 }}
+          className="rounded-2xl bg-red-600/12 border border-red-500/45 p-4 flex flex-wrap items-center justify-between gap-3"
         >
-          {syncProgress === 100 ? (
-            <span className="text-accent flex items-center gap-2"><CheckCircle2 className="w-4 h-4"/> Complete</span>
-          ) : syncing ? (
-            'Transmitting Data...'
-          ) : (
-            'Initiate Satellite Pulse'
-          )}
-        </NeuButton>
-      </NeuCard>
-
-      <NeuCard className="space-y-8">
-        <div className="flex items-center justify-between mb-4">
-          <h3 className="font-serif text-2xl font-bold text-text flex items-center gap-3">
-            <MapIcon className="text-accent w-6 h-6" /> Tactical Overview
-          </h3>
-          <span className="text-[10px] uppercase tracking-widest font-mono font-bold text-text-muted">Interactive Mode</span>
-        </div>
-
-        <MapView onItemAction={(id, type) => setActiveSelection(`[${type.toUpperCase()}] ${id}`)} actionLabel="View Details" />
-
-        {/* Detail Panel */}
-        {activeSelection && (
-          <motion.div 
-            initial={{ opacity: 0, y: -10 }}
-            animate={{ opacity: 1, y: 0 }}
-            className="mt-4 p-4 bg-background border border-text-muted/20 rounded-lg shadow-sm relative"
-          >
-            <div className="flex justify-between items-center mb-2">
-              <h4 className="font-mono font-bold text-sm text-accent flex items-center gap-2">
-                <Activity className="w-4 h-4" />
-                Selection Details
-              </h4>
-              <button onClick={() => setActiveSelection(null)} className="text-text-muted hover:text-text transition-colors">
-                ✕
-              </button>
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-red-500 shrink-0 mt-0.5 animate-pulse" />
+            <div>
+              <h2 className="text-xs font-mono font-bold uppercase tracking-wider text-red-600 dark:text-red-400">
+                Critical Supply Depletion (&lt;25%)
+              </h2>
+              <p className="text-sm text-text mt-0.5">
+                Immediate resupply required for: <strong>{criticalResources.join(', ')}</strong>.
+              </p>
             </div>
-            <p className="text-sm text-text font-sans tracking-wide leading-relaxed">
-              Monitoring active node: <span className="font-bold text-accent">{activeSelection}</span>. 
-              <br/>
-              Logistics teams are coordinating with ground responders for this location. Ensure supply chains are maintained and route conditions are assessed.
-            </p>
-          </motion.div>
-        )}
-      </NeuCard>
-
-      <NeuCard className="space-y-8">
-        <div className="flex items-center justify-between mb-4 border-b border-text-muted/10 pb-4">
-          <h3 className="font-serif text-2xl font-bold text-text flex items-center gap-3">
-            <Package className="text-accent w-6 h-6" /> Resource Levels
-          </h3>
-          <div className="flex items-center gap-2">
-            {dbSyncStatus === 'synced' && (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[10px] font-mono font-bold tracking-widest uppercase bg-emerald-500/10 text-emerald-500 border border-emerald-500/20">
-                <CheckCircle2 className="w-3 h-3"/> DB Synced
-              </span>
-            )}
-            {dbSyncStatus === 'syncing' && (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[10px] font-mono font-bold tracking-widest uppercase bg-accent/10 text-accent border border-accent/20">
-                <RefreshCcw className="w-3 h-3 animate-spin"/> Syncing
-              </span>
-            )}
-            {dbSyncStatus === 'error' && (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[10px] font-mono font-bold tracking-widest uppercase bg-red-500/10 text-red-500 border border-red-500/20">
-                <AlertTriangle className="w-3 h-3"/> Sync Error
-              </span>
-            )}
           </div>
-        </div>
-        
-        <div className="space-y-6">
-          <ResourceBlock name="Universal Blood (O-)" value={bloodLevel} onChange={(v) => handleResourceChange('bloodLevel', v)} onInspect={() => handleInspectResource("Universal Blood (O-)", bloodLevel)} />
-          <ResourceBlock name="Oxygen Tanks" value={oxygenLevel} onChange={(v) => handleResourceChange('oxygenLevel', v)} onInspect={() => handleInspectResource("Oxygen Tanks", oxygenLevel)} />
-          <ResourceBlock name="Field Rations" value={rationsLevel} onChange={(v) => handleResourceChange('rationsLevel', v)} onInspect={() => handleInspectResource("Field Rations", rationsLevel)} />
-        </div>
-      </NeuCard>
-
-      <NeuCard className="space-y-8">
-        <div className="flex items-center justify-between mb-4 border-b border-text-muted/10 pb-4">
-          <h3 className="font-serif text-2xl font-bold text-text flex items-center gap-3">
-            <History className="text-accent w-6 h-6" /> Operation Log
-          </h3>
-          <span className="text-[10px] font-bold uppercase tracking-widest font-mono text-text-muted cursor-pointer hover:text-text transition-colors">View All</span>
-        </div>
-        
-        <div className="space-y-6 flex flex-col pt-2">
-          <div className="flex justify-between items-center">
-            <div className="flex gap-4 items-center">
-              <div className="text-[10px] font-mono font-bold text-accent">SYNC-04</div>
-              <div className="text-sm text-text font-sans">Satellite failover pulse completed. 1KB transfer.</div>
-            </div>
-            <div className="text-[10px] font-bold text-text-muted font-mono">04m ago</div>
-          </div>
-          
-          <div className="flex justify-between items-center">
-            <div className="flex gap-4 items-center">
-              <div className="text-[10px] font-mono font-bold text-text-muted">RSRC-12</div>
-              <div className="text-sm text-text font-sans">Universal Blood (O-) marked as Critical.</div>
-            </div>
-            <div className="text-[10px] font-bold text-text-muted font-mono">2h ago</div>
-          </div>
-
-          <div className="flex justify-between items-center opacity-50">
-            <div className="flex gap-4 items-center">
-              <div className="text-[10px] font-mono font-bold text-text-muted">SYNC-03</div>
-              <div className="text-sm text-text font-sans">Partial mesh sync. 8 nodes updated.</div>
-            </div>
-            <div className="text-[10px] font-bold text-text-muted font-mono">Yesterday</div>
-          </div>
-        </div>
-      </NeuCard>
-
-      {/* Critical Alert Toast */}
-      {criticalAlert && (
-        <motion.div 
-          initial={{ opacity: 0, y: 50, scale: 0.9 }}
-          animate={{ opacity: 1, y: 0, scale: 1 }}
-          exit={{ opacity: 0, scale: 0.9 }}
-          className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[200] bg-red-600 text-white px-6 py-4 rounded-lg shadow-[0_10px_40px_rgba(220,38,38,0.5)] flex items-center gap-4 border border-red-400"
-        >
-          <AlertTriangle className="w-6 h-6 animate-pulse" />
-          <div>
-            <h4 className="font-mono font-bold tracking-widest text-sm">CRITICAL DEPLETION</h4>
-            <p className="text-xs font-sans mt-1">Automatic resupply requested for: {criticalAlert}</p>
-          </div>
+          <NeuButton variant="danger" className="px-3.5 py-2 text-[11px]" onClick={() => setShowBroadcastModal(true)}>
+            <Radio className="w-3.5 h-3.5" /> Request Resupply Alert
+          </NeuButton>
         </motion.div>
       )}
 
-      {/* Resource Depot Modal */}
-      {showDepotModal && (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-background/80 backdrop-blur-sm" onClick={() => setShowDepotModal(false)}>
-          <motion.div 
-            initial={{ opacity: 0, scale: 0.95 }}
-            animate={{ opacity: 1, scale: 1 }}
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md"
-          >
-            <NeuCard variant="glass" className="border-accent/30">
-              <div className="flex justify-between items-start mb-6">
-                <div>
-                  <h2 className="text-2xl font-serif text-accent flex items-center gap-2 mb-1">
-                    <Package className="w-6 h-6" /> HQ-RELAY
-                  </h2>
-                  <p className="text-xs font-mono font-bold text-text-muted uppercase tracking-widest">Primary Resource Depot</p>
-                </div>
-                <button onClick={() => setShowDepotModal(false)} className="text-text-muted hover:text-text">✕</button>
-              </div>
-
-              <div className="space-y-4 mb-6">
-                <div className="flex justify-between items-center border-b border-text-muted/10 pb-2">
-                  <span className="text-sm font-sans font-bold text-text-muted">Universal Blood (O-)</span>
-                  <span className="font-mono font-bold text-text">{bloodLevel}%</span>
-                </div>
-                <div className="flex justify-between items-center border-b border-text-muted/10 pb-2">
-                  <span className="text-sm font-sans font-bold text-text-muted">Oxygen Tanks</span>
-                  <span className="font-mono font-bold text-text">{oxygenLevel}%</span>
-                </div>
-                <div className="flex justify-between items-center border-b border-text-muted/10 pb-2">
-                  <span className="text-sm font-sans font-bold text-text-muted">Field Rations</span>
-                  <span className="font-mono font-bold text-text">{rationsLevel}%</span>
-                </div>
-              </div>
-
-              <div className="bg-background/80 border border-text-muted/10 p-4 rounded-lg shadow-inner">
-                <h3 className="text-xs font-mono font-bold tracking-widest text-accent mb-3 flex items-center gap-2"><PhoneCall className="w-3 h-3"/> CONTACT LOGISTICS</h3>
-                <p className="text-sm font-sans font-bold text-text mb-1 flex items-center justify-between">Commander Jane Doe <span className="text-[10px] bg-accent/10 text-accent px-2 py-0.5 rounded">ONLINE</span></p>
-                <p className="text-xs font-mono text-text-muted font-bold">Uplink: 144.1 MHz (Encrypted)</p>
-              </div>
-            </NeuCard>
-          </motion.div>
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-border pb-4">
+        <div>
+          <h1 className="text-2xl sm:text-3xl font-display text-text font-bold tracking-tight flex items-center gap-3">
+            <Activity className="text-accent w-7 h-7" /> NGO Relief &amp; Logistics Hub
+          </h1>
+          <p className="text-xs text-text-muted mt-1">
+            Real-time inventory tracking, 1KB satellite failover packetization, and shelter coordination.
+          </p>
         </div>
-      )}
-
-      {/* Resource Detail Modal */}
-      {resourceDetail && (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-background/80 backdrop-blur-sm" onClick={() => setResourceDetail(null)}>
-          <motion.div 
-            initial={{ opacity: 0, scale: 0.95 }}
-            animate={{ opacity: 1, scale: 1 }}
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-sm"
-          >
-            <NeuCard variant="glass">
-              <div className="flex justify-between items-start mb-6">
-                <h2 className="text-xl font-serif font-bold text-text">{resourceDetail.name}</h2>
-                <button onClick={() => setResourceDetail(null)} className="text-text-muted hover:text-text">✕</button>
-              </div>
-              <p className="text-sm text-text-muted mb-6 leading-relaxed">
-                Current structural capacity is at <span className="font-bold text-text">{resourceDetail.value}%</span>. Levels are currently nominal and sufficient for ongoing triage operations. Monitor closely over the next operational cycle.
-              </p>
-              <NeuButton className="w-full font-bold" variant="primary" onClick={() => setResourceDetail(null)}>Acknowledge</NeuButton>
-            </NeuCard>
-          </motion.div>
+        <div className="flex flex-wrap items-center gap-2">
+          <NeuButton variant="neu-flat" className="px-3 py-2 text-[11px]" onClick={handleExportCsv}>
+            <Download className="w-3.5 h-3.5" /> CSV
+          </NeuButton>
+          <NeuButton variant="neu-flat" className="px-3 py-2 text-[11px]" onClick={handleExportGeoJson}>
+            <Download className="w-3.5 h-3.5" /> GeoJSON
+          </NeuButton>
+          <NeuButton variant="primary" className="px-3.5 py-2 text-[11px]" onClick={() => setShowBroadcastModal(true)}>
+            <Radio className="w-3.5 h-3.5" /> Broadcast
+          </NeuButton>
         </div>
-      )}
-      {/* Broadcast Modal */}
-      {showBroadcastModal && (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-background/80 backdrop-blur-sm" onClick={() => setShowBroadcastModal(false)}>
-          <motion.div 
-            initial={{ opacity: 0, scale: 0.95 }}
-            animate={{ opacity: 1, scale: 1 }}
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md"
-          >
-            <NeuCard variant="glass" className="border-red-500/30">
-              <div className="flex justify-between items-start mb-6">
-                <div>
-                  <h2 className="text-2xl font-serif text-red-500 flex items-center gap-2 mb-1">
-                    <Radio className="w-6 h-6 animate-pulse" /> Emergency Broadcast
-                  </h2>
-                  <p className="text-xs font-mono font-bold text-text-muted uppercase tracking-widest">Alert All Personnel</p>
-                </div>
-                <button onClick={() => setShowBroadcastModal(false)} className="text-text-muted hover:text-text">✕</button>
-              </div>
+      </div>
 
-              <form onSubmit={(e) => { e.preventDefault(); handleBroadcast(); }} className="space-y-4 mb-6">
-                <div>
-                  <label className="text-xs font-bold font-mono text-text-muted uppercase tracking-widest mb-2 block">Incident Type</label>
-                  <select 
-                    value={broadcastType}
-                    onChange={(e) => setBroadcastType(e.target.value)}
-                    className="w-full bg-background border border-text-muted/20 text-text p-3 rounded-md outline-none focus:border-red-500"
-                    required
-                  >
-                    <option value="Medical">Medical Emergency</option>
-                    <option value="Fire">Fire / Explosion</option>
-                    <option value="Structural Collapse">Structural Collapse</option>
-                    <option value="Hazardous Material">Hazardous Material</option>
-                    <option value="Hostile Threat">Hostile Threat</option>
-                    <option value="Evacuation">Evacuation Order</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="text-xs font-bold font-mono text-text-muted uppercase tracking-widest mb-2 block">Severity Level</label>
-                  <div className="relative">
-                    <div className="absolute inset-y-0 left-3 flex items-center pointer-events-none">
-                      {broadcastSeverity === 'Critical' && <AlertTriangle className="w-4 h-4 text-red-500" />}
-                      {broadcastSeverity === 'High' && <AlertTriangle className="w-4 h-4 text-orange-500" />}
-                      {broadcastSeverity === 'Medium' && <AlertCircle className="w-4 h-4 text-amber-500" />}
-                      {broadcastSeverity === 'Low' && <Info className="w-4 h-4 text-blue-500" />}
-                    </div>
-                    <select 
-                      value={broadcastSeverity}
-                      onChange={(e) => setBroadcastSeverity(e.target.value as any)}
-                      className={`w-full bg-background border text-text p-3 pl-10 rounded-md outline-none transition-colors
-                        ${broadcastSeverity === 'Critical' ? 'border-red-500/50 focus:border-red-500 shadow-[0_0_10px_rgba(239,68,68,0.2)] text-red-500 font-bold' :
-                        broadcastSeverity === 'High' ? 'border-orange-500/50 focus:border-orange-500 text-orange-500 font-bold' :
-                        broadcastSeverity === 'Medium' ? 'border-amber-500/50 focus:border-amber-500 text-amber-500' :
-                        'border-blue-500/50 focus:border-blue-500 text-blue-500'}
-                      `}
-                      required
+      {/* Main Grid */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* Left Column: Inventory + Satellite Sync */}
+        <div className="lg:col-span-5 space-y-6">
+          <NeuCard className="space-y-5">
+            <div className="flex items-center justify-between border-b border-border pb-3">
+              <h2 className="font-display text-lg font-bold text-text flex items-center gap-2">
+                <Package className="text-accent w-5 h-5" /> Relief Supply Levels
+              </h2>
+              <span
+                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase border ${
+                  dbSyncStatus === 'synced'
+                    ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/25'
+                    : dbSyncStatus === 'syncing'
+                      ? 'bg-accent/10 text-accent border-accent/25'
+                      : 'bg-red-500/10 text-red-500 border-red-500/25'
+                }`}
+              >
+                {dbSyncStatus === 'synced' && <CheckCircle2 className="w-3 h-3" />}
+                {dbSyncStatus === 'syncing' && <RefreshCcw className="w-3 h-3 animate-spin" />}
+                {dbSyncStatus === 'error' && <AlertTriangle className="w-3 h-3" />}
+                {dbSyncStatus}
+              </span>
+            </div>
+
+            {(
+              [
+                { key: 'bloodLevel', name: 'Universal Blood (O-)', val: bloodLevel },
+                { key: 'oxygenLevel', name: 'Oxygen Cylinders', val: oxygenLevel },
+                { key: 'rationsLevel', name: 'Field Rations & Water', val: rationsLevel },
+              ] as const
+            ).map((res) => {
+              const status = getResourceStatus(res.val);
+              return (
+                <div key={res.key} className="space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setResourceDetail({ name: res.name, value: res.val })}
+                      className="font-bold text-text hover:text-accent transition-colors cursor-pointer"
                     >
-                      <option value="Low" className="text-text">Low (Advisory)</option>
-                      <option value="Medium" className="text-text">Medium (Caution)</option>
-                      <option value="High" className="text-text">High (Immediate Threat)</option>
-                      <option value="Critical" className="text-text">Critical (Catastrophic)</option>
-                    </select>
+                      {res.name}
+                    </button>
+                    <span className={`font-mono font-bold uppercase text-[11px] ${status.color}`}>
+                      {status.text} · {res.val}%
+                    </span>
+                  </div>
+                  <div className="h-2 w-full rounded-full bg-surface-inset overflow-hidden border border-border">
+                    <div
+                      className={`h-full ${status.bg} transition-all duration-300`}
+                      style={{ width: `${res.val}%` }}
+                    />
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={res.val}
+                      disabled={!canManage}
+                      aria-label={`${res.name} percentage slider`}
+                      onChange={(e) => handleResourceChange(res.key, Number(e.target.value))}
+                      className="flex-1 cursor-pointer disabled:opacity-50"
+                    />
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      value={res.val}
+                      disabled={!canManage}
+                      aria-label={`${res.name} exact percentage`}
+                      onChange={(e) => handleResourceChange(res.key, Number(e.target.value) || 0)}
+                      className="w-16 glass-input py-1 px-2 text-center text-xs font-mono"
+                    />
                   </div>
                 </div>
-                <NeuButton 
-                  type="submit"
-                  className="w-full font-bold bg-red-500/20 text-red-500 hover:bg-red-500 hover:text-white border-red-500/50 mt-4" 
-                  disabled={sendingBroadcast}
-                >
-                  {sendingBroadcast ? 'Transmitting...' : 'Send Broadcast'}
-                </NeuButton>
-              </form>
-            </NeuCard>
-          </motion.div>
-        </div>
-      )}
+              );
+            })}
+          </NeuCard>
 
+          {/* 1KB Satellite Failover Sync */}
+          <NeuCard className="space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="font-display text-lg font-bold text-text flex items-center gap-2">
+                <CloudUpload className="text-accent w-5 h-5" /> Satellite 1KB Failover
+              </h2>
+              <span className="text-[10px] font-mono uppercase px-2 py-0.5 rounded-full bg-surface-inset border border-border text-text-muted">
+                LoRa / SatCom
+              </span>
+            </div>
+
+            <div className="h-2 w-full rounded-full bg-surface-inset overflow-hidden border border-border">
+              <motion.div
+                className="h-full bg-accent"
+                initial={{ width: 0 }}
+                animate={{ width: `${syncProgress}%` }}
+              />
+            </div>
+
+            <div className="flex justify-between text-[11px] font-mono text-text-muted">
+              <span>{syncing ? `Encoding ${syncProgress}%` : lastPacket ? `Last burst: ${lastPacket.bytes} B` : 'Standby'}</span>
+              <span>Budget: 1,024 B max</span>
+            </div>
+
+            <NeuButton
+              variant="primary"
+              className="w-full"
+              onClick={runSatelliteFailoverSync}
+              disabled={syncing}
+            >
+              {syncing ? 'Compiling 1KB Telemetry Burst...' : 'Generate & Sync 1KB Satellite Packet'}
+            </NeuButton>
+
+            {lastPacket && (
+              <div className="p-3 rounded-xl bg-surface-inset border border-border space-y-2">
+                <div className="flex items-center justify-between text-[11px] font-mono">
+                  <span className="text-emerald-600 dark:text-emerald-400 font-bold">
+                    Payload ({lastPacket.bytes} B / 1024 B)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await navigator.clipboard.writeText(lastPacket.json).catch(() => {});
+                      setCopiedPacket(true);
+                      setTimeout(() => setCopiedPacket(false), 1800);
+                    }}
+                    className="inline-flex items-center gap-1 text-text-muted hover:text-text cursor-pointer"
+                  >
+                    {copiedPacket ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copiedPacket ? 'Copied' : 'Copy Packet'}
+                  </button>
+                </div>
+                <pre className="text-[10px] font-mono text-text-muted overflow-x-auto whitespace-pre-wrap break-all">
+                  {lastPacket.json}
+                </pre>
+              </div>
+            )}
+          </NeuCard>
+        </div>
+
+        {/* Right Column: Tactical Map + Depots + Live Operation Log */}
+        <div className="lg:col-span-7 space-y-6">
+          <NeuCard className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-display text-lg font-bold text-text flex items-center gap-2">
+                <MapIcon className="text-accent w-5 h-5" /> Relief Map &amp; Field Assets
+              </h2>
+              <NeuButton
+                variant="neu-flat"
+                className="px-3 py-1.5 text-[11px]"
+                disabled={!canManage}
+                onClick={() => setShowAddAssetModal(true)}
+              >
+                <Plus className="w-3.5 h-3.5 text-accent" /> Pin Depot / Safe Zone
+              </NeuButton>
+            </div>
+
+            <MapView
+              className="h-[380px]"
+              userLocation={userLocation}
+              isSandbox={isSandbox}
+              onItemAction={(id, type) => {
+                if (type === 'asset') {
+                  const found = mapAssets.find((a) => a.id === id);
+                  if (found) setSelectedAsset(found);
+                }
+              }}
+              actionLabel="Inspect"
+            />
+
+            {criticalIncidents.length > 0 && (
+              <div className="space-y-2 pt-2 border-t border-border">
+                <h3 className="text-xs font-mono font-bold uppercase tracking-wider text-red-500">
+                  Recent Critical Broadcasts
+                </h3>
+                {criticalIncidents.map((inc) => (
+                  <div
+                    key={inc.id}
+                    className="p-3 rounded-xl bg-red-500/8 border border-red-500/25 flex items-start justify-between gap-3 text-xs"
+                  >
+                    <div>
+                      <p className="font-bold text-text">{inc.type}</p>
+                      {inc.message && <p className="text-text-muted mt-0.5">{inc.message}</p>}
+                    </div>
+                    <span className="font-mono text-[10px] text-text-muted shrink-0">
+                      {formatRelativeTime(inc.timestamp)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </NeuCard>
+
+          {/* Real Operation Log */}
+          <NeuCard className="space-y-4">
+            <div className="flex items-center justify-between border-b border-border pb-3">
+              <h2 className="font-display text-lg font-bold text-text flex items-center gap-2">
+                <History className="text-accent w-5 h-5" /> Live Operation Log
+              </h2>
+              {operationLogs.length > 5 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllLogs((v) => !v)}
+                  className="text-xs font-mono font-bold text-accent hover:underline cursor-pointer"
+                >
+                  {showAllLogs ? 'Show Recent' : `View All (${operationLogs.length})`}
+                </button>
+              )}
+            </div>
+
+            {visibleLogs.length === 0 ? (
+              <p className="text-xs text-text-muted italic py-3">
+                No logged relief operations yet. Run a Satellite Sync or send a broadcast to populate the ledger.
+              </p>
+            ) : (
+              <div className="space-y-2.5">
+                {visibleLogs.map((entry) => (
+                  <div
+                    key={entry.id}
+                    className="flex items-start justify-between gap-3 p-3 rounded-xl bg-surface-inset/50 border border-border text-xs"
+                  >
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <span className="font-mono font-bold text-[10px] px-2 py-0.5 rounded bg-accent/12 text-accent border border-accent/25 shrink-0">
+                        {entry.code}
+                      </span>
+                      <span className="text-text leading-relaxed">{entry.message}</span>
+                    </div>
+                    <span className="font-mono text-[10px] text-text-muted shrink-0">
+                      {formatRelativeTime(entry.timestamp)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </NeuCard>
+        </div>
+      </div>
+
+      {/* Resource Detail Dialog */}
+      <ModalDialog
+        open={Boolean(resourceDetail)}
+        onClose={() => setResourceDetail(null)}
+        title={resourceDetail?.name || 'Supply Status'}
+        maxWidthClass="max-w-sm"
+      >
+        {resourceDetail && (
+          <div className="space-y-4">
+            <p className="text-sm text-text-muted leading-relaxed">
+              Current operational stock stands at <strong className="text-text">{resourceDetail.value}%</strong>.{' '}
+              {resourceDetail.value < 25
+                ? 'Stock is critically depleted — issue a resupply broadcast and prioritize allocation to ESI 1–2 incidents.'
+                : 'Stock levels are currently stable for ongoing field relief operations.'}
+            </p>
+            <NeuButton variant="primary" className="w-full" onClick={() => setResourceDetail(null)}>
+              Acknowledge
+            </NeuButton>
+          </div>
+        )}
+      </ModalDialog>
+
+      {/* Asset Detail Dialog */}
+      <ModalDialog
+        open={Boolean(selectedAsset)}
+        onClose={() => setSelectedAsset(null)}
+        title={selectedAsset?.name || 'Field Asset'}
+        subtitle={selectedAsset ? `${selectedAsset.kind.toUpperCase()} · ${selectedAsset.category || 'Relief'}` : undefined}
+        maxWidthClass="max-w-sm"
+      >
+        {selectedAsset && (
+          <div className="space-y-4 text-sm">
+            <div className="p-3 rounded-xl bg-surface-inset border border-border font-mono text-xs space-y-1.5">
+              <p>Capacity: <strong>{selectedAsset.capacity || 'Nominal'}</strong></p>
+              <p>Contact: <strong>{selectedAsset.contact || 'VHF Default'}</strong></p>
+              <p>Coordinates: <strong>{selectedAsset.lat.toFixed(4)}, {selectedAsset.lng.toFixed(4)}</strong></p>
+            </div>
+            <div className="flex gap-2">
+              {canManage && (
+                <NeuButton
+                  variant="danger"
+                  className="flex-1"
+                  onClick={() => handleRemoveAsset(selectedAsset.id)}
+                >
+                  <Trash2 className="w-3.5 h-3.5" /> Remove Pin
+                </NeuButton>
+              )}
+              <NeuButton variant="neu-flat" className="flex-1" onClick={() => setSelectedAsset(null)}>
+                Close
+              </NeuButton>
+            </div>
+          </div>
+        )}
+      </ModalDialog>
+
+      {/* Add Depot / Safe Zone Dialog */}
+      <ModalDialog
+        open={showAddAssetModal}
+        onClose={() => setShowAddAssetModal(false)}
+        title="Register Supply Depot or Safe Zone"
+        subtitle="Places a live tactical marker near your current sector"
+        icon={<MapPin className="w-5 h-5 text-accent" />}
+        maxWidthClass="max-w-md"
+      >
+        <form onSubmit={handleAddMapAsset} className="space-y-4">
+          <div className="grid grid-cols-2 gap-2">
+            <NeuButton
+              active={assetKind === 'depot'}
+              onClick={() => setAssetKind('depot')}
+              className="py-2"
+            >
+              Supply Depot
+            </NeuButton>
+            <NeuButton
+              active={assetKind === 'safezone'}
+              onClick={() => setAssetKind('safezone')}
+              className="py-2"
+            >
+              Safe Zone
+            </NeuButton>
+          </div>
+          <div>
+            <label htmlFor="asset-name" className="block text-xs font-mono uppercase text-text-muted mb-1">
+              Site Name
+            </label>
+            <input
+              id="asset-name"
+              type="text"
+              value={assetName}
+              onChange={(e) => setAssetName(e.target.value)}
+              placeholder={assetKind === 'depot' ? 'e.g. West Wing Medical Cache' : 'e.g. Community High School Shelter'}
+              className="glass-input text-sm"
+              required
+            />
+          </div>
+          {assetKind === 'depot' && (
+            <div>
+              <label htmlFor="asset-cat" className="block text-xs font-mono uppercase text-text-muted mb-1">
+                Depot Category
+              </label>
+              <select
+                id="asset-cat"
+                value={assetCategory}
+                onChange={(e) => setAssetCategory(e.target.value as 'Medical' | 'Food' | 'Equipment')}
+                className="glass-input text-sm"
+              >
+                <option value="Medical">Medical Supplies</option>
+                <option value="Food">Food &amp; Clean Water</option>
+                <option value="Equipment">Rescue Equipment</option>
+              </select>
+            </div>
+          )}
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label htmlFor="asset-cap" className="block text-xs font-mono uppercase text-text-muted mb-1">
+                Capacity / Notes
+              </label>
+              <input
+                id="asset-cap"
+                type="text"
+                value={assetCapacity}
+                onChange={(e) => setAssetCapacity(e.target.value)}
+                placeholder="e.g. 200 beds / O2 ready"
+                className="glass-input text-xs"
+              />
+            </div>
+            <div>
+              <label htmlFor="asset-contact" className="block text-xs font-mono uppercase text-text-muted mb-1">
+                Radio / Contact
+              </label>
+              <input
+                id="asset-contact"
+                type="text"
+                value={assetContact}
+                onChange={(e) => setAssetContact(e.target.value)}
+                placeholder="e.g. 144.5 MHz"
+                className="glass-input text-xs"
+              />
+            </div>
+          </div>
+          <NeuButton type="submit" variant="primary" className="w-full">
+            Save Tactical Asset
+          </NeuButton>
+        </form>
+      </ModalDialog>
+
+      {/* NGO Emergency Broadcast Modal */}
+      <ModalDialog
+        open={showBroadcastModal}
+        onClose={() => setShowBroadcastModal(false)}
+        title="Dispatch Relief Broadcast"
+        subtitle="Alerts connected responders and citizens"
+        icon={<Radio className="w-5 h-5 text-red-500" />}
+        maxWidthClass="max-w-md"
+      >
+        <form onSubmit={handleBroadcast} className="space-y-4">
+          <div>
+            <label htmlFor="ngo-b-type" className="block text-xs font-mono uppercase text-text-muted mb-1">
+              Incident / Notice Type
+            </label>
+            <select
+              id="ngo-b-type"
+              value={broadcastType}
+              onChange={(e) => setBroadcastType(e.target.value)}
+              className="glass-input text-sm"
+              required
+            >
+              <option value="Medical Supply Drop">Medical Supply Drop</option>
+              <option value="Shelter Capacity Open">Shelter Capacity Open</option>
+              <option value="Evacuation Route Update">Evacuation Route Update</option>
+              <option value="Water & Ration Distribution">Water &amp; Ration Distribution</option>
+              <option value="Hazard / Road Closure">Hazard / Road Closure</option>
+              <option value="Critical Resupply Needed">Critical Resupply Needed</option>
+            </select>
+          </div>
+          <div>
+            <label htmlFor="ngo-b-sev" className="block text-xs font-mono uppercase text-text-muted mb-1">
+              Severity Level
+            </label>
+            <select
+              id="ngo-b-sev"
+              value={broadcastSeverity}
+              onChange={(e) => setBroadcastSeverity(e.target.value as EmergencyBroadcast['severity'])}
+              className="glass-input text-sm"
+              required
+            >
+              <option value="Low">Low (Advisory)</option>
+              <option value="Medium">Medium (Caution)</option>
+              <option value="High">High (Immediate Action)</option>
+              <option value="Critical">Critical (Catastrophic)</option>
+            </select>
+          </div>
+          <div>
+            <label htmlFor="ngo-b-msg" className="block text-xs font-mono uppercase text-text-muted mb-1">
+              Instructions / Details
+            </label>
+            <textarea
+              id="ngo-b-msg"
+              value={broadcastMessage}
+              onChange={(e) => setBroadcastMessage(e.target.value)}
+              placeholder="Provide clear coordinates, safe corridors, or supply drop instructions..."
+              className="glass-input text-sm h-24 resize-none"
+              required
+            />
+          </div>
+          <label className="flex items-center gap-2 text-xs text-text-muted cursor-pointer">
+            <input
+              type="checkbox"
+              checked={attachGps}
+              onChange={(e) => setAttachGps(e.target.checked)}
+              className="w-4 h-4"
+            />
+            Attach my GPS coordinates ({userLocation ? 'GPS available' : 'will send as global broadcast'})
+          </label>
+          <NeuButton type="submit" variant="danger" className="w-full" disabled={sendingBroadcast}>
+            {sendingBroadcast ? 'Transmitting...' : 'Transmit Broadcast'}
+          </NeuButton>
+        </form>
+      </ModalDialog>
     </div>
   );
 }

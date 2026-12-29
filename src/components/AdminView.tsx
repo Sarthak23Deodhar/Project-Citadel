@@ -1,154 +1,237 @@
 import React, { useState, useEffect } from 'react';
 import { NeuCard } from './NeuCard';
-import { ShieldAlert, Users, Activity, Settings, Database, ServerCrash, AlertTriangle, AlertCircle, Info, Send, CheckCircle2, Megaphone, Plus, Save } from 'lucide-react';
-import { db, auth } from '../lib/firebase';
-import { collection, query, where, onSnapshot, orderBy, setDoc, updateDoc, doc, deleteDoc } from 'firebase/firestore';
-import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
 import { NeuButton } from './NeuButton';
+import { ModalDialog } from './ModalDialog';
+import {
+  ShieldAlert,
+  Users,
+  Activity,
+  Settings,
+  Database,
+  ServerCrash,
+  AlertTriangle,
+  Send,
+  CheckCircle2,
+  Megaphone,
+  Save,
+  Trash2,
+  X,
+  Radio,
+  Search,
+  RotateCcw,
+} from 'lucide-react';
+import { db, auth } from '../lib/firebase';
+import {
+  collection,
+  query,
+  where,
+  onSnapshot,
+  orderBy,
+  setDoc,
+  updateDoc,
+  doc,
+  deleteDoc,
+} from 'firebase/firestore';
+import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
+import { showToast } from '../lib/toast';
 import { MapView } from './MapView';
+import { resetSandboxData, subscribeSandbox, updateSandbox } from '../lib/localDemoStore';
+import { formatRelativeTime } from '../lib/geo';
+import type { EmergencyBroadcast, PatientRecord, SystemConfig, TriageStrictness, UserProfile } from '../types';
 
-const DEFAULT_TEMPLATES = [
-  { id: 'evac', name: 'Evacuation Warning', type: 'Evacuation', severity: 'Critical', defaultMessage: 'Please evacuate the area immediately. Use designated safe routes.' },
-  { id: 'shelter', name: 'Shelter Open', type: 'Shelter', severity: 'Low', defaultMessage: 'A new emergency shelter has been opened. Food and water are available.' },
-  { id: 'medical', name: 'Medical Help Needed', type: 'Medical', severity: 'High', defaultMessage: 'Medical professionals are required at the central triage location.' },
-  { id: 'supplies', name: 'Supplies Distribution', type: 'Supplies', severity: 'Medium', defaultMessage: 'Emergency supplies are being distributed at the main depot.' },
-] as const;
+interface BroadcastTemplate {
+  id: string;
+  name: string;
+  type: string;
+  severity: EmergencyBroadcast['severity'];
+  defaultMessage: string;
+  custom?: boolean;
+}
 
-export function AdminView() {
-  const [criticalIncidentsCount, setCriticalIncidentsCount] = useState(0);
-  const [activeIncidents, setActiveIncidents] = useState<any[]>([]);
-  const [activeBroadcasts, setActiveBroadcasts] = useState<any[]>([]);
+const DEFAULT_TEMPLATES: BroadcastTemplate[] = [
+  {
+    id: 'evac',
+    name: 'Evacuation Warning',
+    type: 'Evacuation',
+    severity: 'Critical',
+    defaultMessage: 'Evacuate the affected sector immediately using designated safe corridors.',
+  },
+  {
+    id: 'shelter',
+    name: 'Shelter Open',
+    type: 'Shelter',
+    severity: 'Low',
+    defaultMessage: 'An emergency shelter is now open with clean water, rations, and charging.',
+  },
+  {
+    id: 'medical',
+    name: 'Medical Surge Needed',
+    type: 'Medical',
+    severity: 'High',
+    defaultMessage: 'Verified medical responders are requested at the central triage staging point.',
+  },
+  {
+    id: 'supplies',
+    name: 'Supplies Distribution',
+    type: 'Supplies',
+    severity: 'Medium',
+    defaultMessage: 'Emergency medical and water supplies are being distributed at the main depot.',
+  },
+];
+
+interface AdminViewProps {
+  systemConfig: SystemConfig;
+  userLocation?: { lat: number; lng: number } | null;
+  isSandbox?: boolean;
+}
+
+export function AdminView({ systemConfig, userLocation, isSandbox = false }: AdminViewProps) {
+  const [activeIncidents, setActiveIncidents] = useState<PatientRecord[]>([]);
+  const [activeBroadcasts, setActiveBroadcasts] = useState<EmergencyBroadcast[]>([]);
   const [dbStatus, setDbStatus] = useState<'online' | 'offline'>('online');
   const [totalUsersCount, setTotalUsersCount] = useState(0);
-  const [responderUsers, setResponderUsers] = useState<any[]>([]);
+  const [responderUsers, setResponderUsers] = useState<Array<UserProfile & { id: string }>>([]);
+  const [responderFilter, setResponderFilter] = useState<'all' | 'pending' | 'verified'>('all');
+  const [responderSearch, setResponderSearch] = useState('');
   const [verifyingUserId, setVerifyingUserId] = useState<string | null>(null);
 
-  // Broadcast Composer States
-  const [customTemplates, setCustomTemplates] = useState<any[]>([]);
+  // Broadcast Composer
+  const [customTemplates, setCustomTemplates] = useState<BroadcastTemplate[]>([]);
   const [selectedTemplate, setSelectedTemplate] = useState<string>('evac');
   const [bType, setBType] = useState<string>('Evacuation');
-  const [bSeverity, setBSeverity] = useState<'Low' | 'Medium' | 'High' | 'Critical'>('Critical');
-  const [bMessage, setBMessage] = useState<string>('Please evacuate the area immediately. Use designated safe routes.');
+  const [bSeverity, setBSeverity] = useState<EmergencyBroadcast['severity']>('Critical');
+  const [bMessage, setBMessage] = useState<string>(DEFAULT_TEMPLATES[0].defaultMessage);
+  const [attachGps, setAttachGps] = useState<boolean>(false);
   const [isConfirming, setIsConfirming] = useState(false);
   const [hasExplicitlyConfirmed, setHasExplicitlyConfirmed] = useState(false);
   const [isConfirmingClearAll, setIsConfirmingClearAll] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [isSavingTemplate, setIsSavingTemplate] = useState(false);
   const [newTemplateName, setNewTemplateName] = useState('');
-  
-  // Monitoring States
+
+  // Monitoring & Assignment
   const [monitoringAlertId, setMonitoringAlertId] = useState<string | null>(null);
-
-  // System Config States
-  const [triageStrictness, setTriageStrictness] = useState<'Lenient' | 'Standard' | 'Strict'>('Standard');
-  const [autoDispatch, setAutoDispatch] = useState<boolean>(true);
   const [savingConfig, setSavingConfig] = useState<string | null>(null);
-
-  // Assigment States
   const [assigningResponderFor, setAssigningResponderFor] = useState<string | null>(null);
   const [responderIdInput, setResponderIdInput] = useState('');
 
   useEffect(() => {
-    // Load custom templates
-    const saved = localStorage.getItem('customBroadcastTemplates');
-    if (saved) {
-      try {
-        setCustomTemplates(JSON.parse(saved));
-      } catch (e) {
-        console.error('Failed to load custom templates', e);
-      }
+    try {
+      const saved = localStorage.getItem('customBroadcastTemplates');
+      if (saved) setCustomTemplates(JSON.parse(saved));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isSandbox) {
+      return subscribeSandbox((s) => {
+        setTotalUsersCount(s.responders.length + 14);
+        setResponderUsers(
+          [...s.responders].sort((a, b) => Number(a.verified) - Number(b.verified))
+        );
+        setActiveIncidents(s.patients.filter((p) => p.esiScore <= 2 && p.status !== 'Resolved'));
+        setActiveBroadcasts(s.broadcasts);
+        setDbStatus('online');
+      });
     }
 
-    // Listen to users count and responder verification queue
-    const unsubUsers = onSnapshot(collection(db, 'users'), (snapshot) => {
-      setTotalUsersCount(snapshot.size);
-      const responders: any[] = [];
-      snapshot.forEach((docSnap) => {
-        const data = docSnap.data();
-        if (data.role === 'Doctor' || data.role === 'NGO') {
-          responders.push({ id: docSnap.id, ...data });
-        }
-      });
-      responders.sort((a, b) => Number(a.verified === true) - Number(b.verified === true));
-      setResponderUsers(responders);
-    }, (error) => {
-      console.error(error);
-      setDbStatus('offline');
-      handleFirestoreError(error, OperationType.LIST, 'users');
-    });
-
-    // Listen to critical incidents
-    const qIncidents = query(collection(db, 'triage_records'), where('esiScore', '<=', 2));
-    const unsubIncidents = onSnapshot(qIncidents, (snapshot) => {
-      setCriticalIncidentsCount(snapshot.size);
-      const incidents: any[] = [];
-      snapshot.forEach(doc => {
-        incidents.push({ id: doc.id, ...doc.data() });
-      });
-      setActiveIncidents(incidents);
-    }, (error) => {
-      console.error(error);
-      setDbStatus('offline');
-      handleFirestoreError(error, OperationType.LIST, 'triage_records');
-    });
-
-    // Listen to active broadcasts
-    const qBroadcasts = query(collection(db, 'broadcasts'), orderBy('timestamp', 'desc'));
-    const unsubBroadcasts = onSnapshot(qBroadcasts, (snapshot) => {
-      const broadcasts: any[] = [];
-      snapshot.forEach(doc => {
-        broadcasts.push({ id: doc.id, ...doc.data() });
-      });
-      setActiveBroadcasts(broadcasts.slice(0, 5)); // Keep latest 5
-    }, (error) => {
-      console.error(error);
-      setDbStatus('offline');
-      handleFirestoreError(error, OperationType.LIST, 'broadcasts');
-    });
-
-    // Listen to system config
-    const unsubConfig = onSnapshot(doc(db, 'resources', 'system_config'), (snapshot) => {
-      if (snapshot.exists()) {
-        const data = snapshot.data();
-        if (data.triageStrictness) setTriageStrictness(data.triageStrictness);
-        if (data.autoDispatch !== undefined) setAutoDispatch(data.autoDispatch);
+    const unsubUsers = onSnapshot(
+      collection(db, 'users'),
+      (snapshot) => {
+        setDbStatus('online');
+        setTotalUsersCount(snapshot.size);
+        const responders: Array<UserProfile & { id: string }> = [];
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data() as UserProfile;
+          if (data.role === 'Doctor' || data.role === 'NGO') {
+            responders.push({ ...data, id: docSnap.id });
+          }
+        });
+        responders.sort((a, b) => Number(a.verified === true) - Number(b.verified === true));
+        setResponderUsers(responders);
+      },
+      (error) => {
+        setDbStatus('offline');
+        handleFirestoreError(error, OperationType.LIST, 'users', { silent: true });
       }
-    });
+    );
+
+    const qIncidents = query(collection(db, 'triage_records'), where('esiScore', '<=', 2));
+    const unsubIncidents = onSnapshot(
+      qIncidents,
+      (snapshot) => {
+        const incidents: PatientRecord[] = [];
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data() as PatientRecord;
+          if (data.status !== 'Resolved') {
+            incidents.push({ ...data, id: docSnap.id });
+          }
+        });
+        incidents.sort((a, b) => a.esiScore - b.esiScore || b.timestamp - a.timestamp);
+        setActiveIncidents(incidents);
+      },
+      (error) => {
+        setDbStatus('offline');
+        handleFirestoreError(error, OperationType.LIST, 'triage_records', { silent: true });
+      }
+    );
+
+    const qBroadcasts = query(collection(db, 'broadcasts'), orderBy('timestamp', 'desc'));
+    const unsubBroadcasts = onSnapshot(
+      qBroadcasts,
+      (snapshot) => {
+        const broadcasts: EmergencyBroadcast[] = [];
+        snapshot.forEach((docSnap) => {
+          broadcasts.push({ ...(docSnap.data() as EmergencyBroadcast), id: docSnap.id });
+        });
+        setActiveBroadcasts(broadcasts);
+      },
+      (error) => {
+        setDbStatus('offline');
+        handleFirestoreError(error, OperationType.LIST, 'broadcasts', { silent: true });
+      }
+    );
 
     return () => {
       unsubUsers();
       unsubIncidents();
       unsubBroadcasts();
-      unsubConfig();
     };
-  }, []);
+  }, [isSandbox]);
 
-  const allTemplates = [...DEFAULT_TEMPLATES, ...customTemplates, { id: 'custom_new', name: 'Custom Broadcast...', type: 'Custom', severity: 'Medium', defaultMessage: '' }];
+  const allTemplates: BroadcastTemplate[] = [
+    ...DEFAULT_TEMPLATES,
+    ...customTemplates,
+    { id: 'custom_new', name: '+ Custom Broadcast...', type: 'Custom', severity: 'Medium', defaultMessage: '' },
+  ];
 
   const handleTemplateChange = (templateId: string) => {
     setSelectedTemplate(templateId);
     if (templateId === 'custom_new') {
-      setBType('Custom');
+      setBType('');
       setBSeverity('Medium');
       setBMessage('');
-    } else {
-      const tmpl = allTemplates.find(t => t.id === templateId);
-      if (tmpl) {
-        setBType(tmpl.type);
-        setBSeverity(tmpl.severity as 'Low' | 'Medium' | 'High' | 'Critical');
-        setBMessage(tmpl.defaultMessage || '');
-      }
+      return;
+    }
+    const tmpl = allTemplates.find((t) => t.id === templateId);
+    if (tmpl) {
+      setBType(tmpl.type);
+      setBSeverity(tmpl.severity);
+      setBMessage(tmpl.defaultMessage);
     }
   };
 
   const saveCustomTemplate = () => {
-    if (!newTemplateName.trim()) return;
-    const newTmpl = {
+    if (!newTemplateName.trim() || !bType.trim()) return;
+    const newTmpl: BroadcastTemplate = {
       id: `tmpl_${Date.now()}`,
-      name: newTemplateName,
-      type: bType,
+      name: newTemplateName.trim(),
+      type: bType.trim(),
       severity: bSeverity,
-      defaultMessage: bMessage
+      defaultMessage: bMessage.trim(),
+      custom: true,
     };
     const updated = [...customTemplates, newTmpl];
     setCustomTemplates(updated);
@@ -156,601 +239,825 @@ export function AdminView() {
     setIsSavingTemplate(false);
     setNewTemplateName('');
     setSelectedTemplate(newTmpl.id);
+    showToast({ title: `Template "${newTmpl.name}" saved`, tone: 'success' });
+  };
+
+  const deleteCustomTemplate = (id: string) => {
+    const updated = customTemplates.filter((t) => t.id !== id);
+    setCustomTemplates(updated);
+    localStorage.setItem('customBroadcastTemplates', JSON.stringify(updated));
+    handleTemplateChange('evac');
+    showToast({ title: 'Custom template deleted', tone: 'info' });
   };
 
   const handleSendBroadcast = async () => {
-    if (!bType) return;
+    if (!bType.trim()) return;
     setIsSending(true);
+    const id = `bdc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const payload: EmergencyBroadcast = {
+      id,
+      type: bType.trim(),
+      severity: bSeverity,
+      message: bMessage.trim(),
+      timestamp: Date.now(),
+      senderId: isSandbox ? 'admin_cmd' : auth.currentUser?.uid || 'Admin',
+      senderName: 'Global Command Center',
+      ...(attachGps && userLocation ? { location: userLocation } : {}),
+    };
+
     try {
-      const id = `bdc_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-      await setDoc(doc(collection(db, 'broadcasts'), id), {
-        type: bType,
-        severity: bSeverity,
-        message: bMessage,
-        timestamp: Date.now(),
-        senderId: auth.currentUser?.uid || 'Admin'
-      });
+      if (isSandbox) {
+        updateSandbox((prev) => ({
+          ...prev,
+          broadcasts: [payload, ...prev.broadcasts],
+          operationLogs: [
+            {
+              id: `log_${Date.now()}`,
+              code: 'CMD-TX',
+              category: 'BROADCAST',
+              message: `Global ${bSeverity} broadcast dispatched: ${payload.type}`,
+              timestamp: Date.now(),
+              actor: 'Command Admin',
+            },
+            ...prev.operationLogs,
+          ],
+        }));
+      } else {
+        await setDoc(doc(collection(db, 'broadcasts'), id), payload);
+      }
       setIsConfirming(false);
       setHasExplicitlyConfirmed(false);
-      // Reset to default
       handleTemplateChange('evac');
+      showToast({ title: 'Global Emergency Broadcast Dispatched', tone: 'success' });
     } catch (err) {
-      console.error(err);
-      alert('Failed to send broadcast.');
-      handleFirestoreError(err, OperationType.WRITE, 'broadcasts');
+      const info = handleFirestoreError(err, OperationType.WRITE, 'broadcasts');
+      showToast({ title: 'Broadcast failed', description: info.friendlyMessage, tone: 'error' });
     } finally {
       setIsSending(false);
     }
   };
 
-  const handleStrictnessChange = async (level: 'Lenient' | 'Standard' | 'Strict') => {
-    setTriageStrictness(level);
-    setSavingConfig('strictness');
+  const persistSystemConfig = async (patch: Partial<SystemConfig>, key: string) => {
+    setSavingConfig(key);
     try {
-      await setDoc(doc(db, 'resources', 'system_config'), { triageStrictness: level }, { merge: true });
-      setTimeout(() => setSavingConfig(null), 1000);
+      if (isSandbox) {
+        updateSandbox((prev) => ({
+          ...prev,
+          systemConfig: { ...prev.systemConfig, ...patch },
+        }));
+      } else {
+        await setDoc(doc(db, 'resources', 'system_config'), patch, { merge: true });
+      }
+      setTimeout(() => setSavingConfig(null), 900);
     } catch (err) {
-      console.error(err);
       setSavingConfig(null);
-      handleFirestoreError(err, OperationType.WRITE, 'resources/system_config');
+      const info = handleFirestoreError(err, OperationType.WRITE, 'resources/system_config');
+      showToast({ title: 'Config update failed', description: info.friendlyMessage, tone: 'error' });
     }
   };
 
-  const handleClearAlert = async (id: string, e?: React.MouseEvent) => {
-    if (e) e.stopPropagation();
+  const handleClearAlert = async (id: string) => {
     try {
-      await deleteDoc(doc(db, 'broadcasts', id));
+      if (isSandbox) {
+        updateSandbox((prev) => ({
+          ...prev,
+          broadcasts: prev.broadcasts.filter((b) => b.id !== id),
+        }));
+      } else {
+        await deleteDoc(doc(db, 'broadcasts', id));
+      }
       if (monitoringAlertId === id) setMonitoringAlertId(null);
+      showToast({ title: 'Broadcast cleared', tone: 'info' });
     } catch (err) {
-      console.error(err);
-      handleFirestoreError(err, OperationType.DELETE, `broadcasts/${id}`);
+      const info = handleFirestoreError(err, OperationType.DELETE, `broadcasts/${id}`);
+      showToast({ title: 'Failed to clear alert', description: info.friendlyMessage, tone: 'error' });
     }
   };
 
-  const handleClearIncident = async (id: string, e?: React.MouseEvent) => {
-    if (e) e.stopPropagation();
+  const handleClearIncident = async (id: string) => {
     try {
-      await deleteDoc(doc(db, 'triage_records', id));
+      if (isSandbox) {
+        updateSandbox((prev) => ({
+          ...prev,
+          patients: prev.patients.filter((p) => p.id !== id),
+        }));
+      } else {
+        await deleteDoc(doc(db, 'triage_records', id));
+      }
+      showToast({ title: 'Incident removed', tone: 'info' });
     } catch (err) {
-      console.error(err);
-      handleFirestoreError(err, OperationType.DELETE, `triage_records/${id}`);
+      const info = handleFirestoreError(err, OperationType.DELETE, `triage_records/${id}`);
+      showToast({ title: 'Failed to remove incident', description: info.friendlyMessage, tone: 'error' });
     }
   };
 
   const handleClearAllAlerts = async () => {
     try {
-      for (const alert of activeBroadcasts) {
-        await deleteDoc(doc(db, 'broadcasts', alert.id));
+      if (isSandbox) {
+        updateSandbox((prev) => ({ ...prev, broadcasts: [] }));
+      } else {
+        await Promise.all(activeBroadcasts.map((a) => deleteDoc(doc(db, 'broadcasts', a.id))));
       }
       setMonitoringAlertId(null);
       setIsConfirmingClearAll(false);
+      showToast({ title: 'All active broadcasts cleared', tone: 'info' });
     } catch (err) {
-      console.error(err);
-      handleFirestoreError(err, OperationType.DELETE, 'broadcasts');
+      const info = handleFirestoreError(err, OperationType.DELETE, 'broadcasts');
+      showToast({ title: 'Failed to clear all broadcasts', description: info.friendlyMessage, tone: 'error' });
     }
   };
 
-  const handleAssignResponderInit = (incidentId: string) => {
-    setAssigningResponderFor(incidentId);
-    setResponderIdInput('');
-  };
-
   const handleAssignResponderSubmit = async (incidentId: string) => {
-    if (!responderIdInput.trim()) return;
+    const rid = responderIdInput.trim();
+    if (!rid) return;
     try {
-      await setDoc(doc(db, 'triage_records', incidentId), { assignedResponderId: responderIdInput.trim() }, { merge: true });
+      if (isSandbox) {
+        updateSandbox((prev) => ({
+          ...prev,
+          patients: prev.patients.map((p) =>
+            p.id === incidentId
+              ? { ...p, assignedResponderId: rid, status: 'Dispatched', lastUpdatedAt: Date.now() }
+              : p
+          ),
+        }));
+      } else {
+        await setDoc(
+          doc(db, 'triage_records', incidentId),
+          { assignedResponderId: rid, status: 'Dispatched', lastUpdatedAt: Date.now() },
+          { merge: true }
+        );
+      }
       setAssigningResponderFor(null);
       setResponderIdInput('');
+      showToast({ title: `Dispatched ${rid}`, tone: 'success' });
     } catch (err) {
-      console.error(err);
-      handleFirestoreError(err, OperationType.WRITE, `triage_records/${incidentId}`);
+      const info = handleFirestoreError(err, OperationType.WRITE, `triage_records/${incidentId}`);
+      showToast({ title: 'Dispatch failed', description: info.friendlyMessage, tone: 'error' });
     }
   };
 
   const handleSetUserVerified = async (userId: string, verified: boolean) => {
     setVerifyingUserId(userId);
     try {
-      await updateDoc(doc(db, 'users', userId), { verified });
+      if (isSandbox) {
+        updateSandbox((prev) => ({
+          ...prev,
+          responders: prev.responders.map((u) => (u.id === userId ? { ...u, verified } : u)),
+        }));
+      } else {
+        await updateDoc(doc(db, 'users', userId), { verified });
+      }
+      showToast({
+        title: verified ? 'Responder Verified' : 'Responder Privileges Revoked',
+        tone: verified ? 'success' : 'warning',
+      });
     } catch (err) {
-      console.error(err);
-      handleFirestoreError(err, OperationType.UPDATE, `users/${userId}`);
+      const info = handleFirestoreError(err, OperationType.UPDATE, `users/${userId}`);
+      showToast({ title: 'Verification update failed', description: info.friendlyMessage, tone: 'error' });
     } finally {
       setVerifyingUserId(null);
     }
   };
 
-  const toggleAutoDispatch = async () => {
-    const newVal = !autoDispatch;
-    setAutoDispatch(newVal);
-    setSavingConfig('autodispatch');
-    try {
-      await setDoc(doc(db, 'resources', 'system_config'), { autoDispatch: newVal }, { merge: true });
-      setTimeout(() => setSavingConfig(null), 1000);
-    } catch (err) {
-      console.error(err);
-      setSavingConfig(null);
-      handleFirestoreError(err, OperationType.WRITE, 'resources/system_config');
-    }
-  };
+  const filteredResponders = responderUsers.filter((u) => {
+    if (responderFilter === 'pending' && u.verified) return false;
+    if (responderFilter === 'verified' && !u.verified) return false;
+    if (!responderSearch.trim()) return true;
+    const q = responderSearch.toLowerCase();
+    return (
+      (u.fullName || '').toLowerCase().includes(q) ||
+      (u.accessKey || '').toLowerCase().includes(q) ||
+      (u.email || '').toLowerCase().includes(q) ||
+      u.role.toLowerCase().includes(q)
+    );
+  });
+
+  const selectedCustomTemplate = customTemplates.find((t) => t.id === selectedTemplate);
+  const pendingCount = responderUsers.filter((u) => !u.verified).length;
 
   return (
-    <div className="space-y-6">
-      <header className="mb-8">
-        <h2 className="text-2xl font-serif text-accent flex items-center gap-3">
-          <ShieldAlert className="w-6 h-6" />
-          Global Command Center
-        </h2>
-        <p className="text-text-muted mt-2 text-sm">System administration and global crisis monitoring overview.</p>
+    <div className="max-w-6xl mx-auto py-2 space-y-6">
+      <header className="flex flex-wrap items-center justify-between gap-4 border-b border-border pb-4">
+        <div>
+          <h1 className="text-2xl sm:text-3xl font-display font-bold text-text flex items-center gap-3">
+            <ShieldAlert className="w-7 h-7 text-accent" />
+            Global Command Center
+          </h1>
+          <p className="text-xs text-text-muted mt-1">
+            Responder verification, global emergency dispatch, AI strictness governance, and tactical oversight.
+          </p>
+        </div>
+        {isSandbox && (
+          <NeuButton
+            variant="neu-flat"
+            className="px-3 py-2 text-[11px]"
+            onClick={() => {
+              resetSandboxData(userLocation || undefined);
+              showToast({ title: 'Sandbox data reset to baseline scenario', tone: 'info' });
+            }}
+          >
+            <RotateCcw className="w-3.5 h-3.5" /> Reset Sandbox Data
+          </NeuButton>
+        )}
       </header>
 
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8">
-        <NeuCard className="p-6 text-center">
-          <Users className="w-8 h-8 text-accent mx-auto mb-2 opacity-80" />
-          <h3 className="text-3xl font-bold text-text">{totalUsersCount}</h3>
-          <p className="text-xs font-medium text-text-muted uppercase tracking-wider mt-1">Total Users</p>
-        </NeuCard>
-        <NeuCard className="p-6 text-center">
-          <Activity className="w-8 h-8 text-red-500 mx-auto mb-2 opacity-80" />
-          <h3 className="text-3xl font-bold text-text">{criticalIncidentsCount}</h3>
-          <p className="text-xs font-medium text-text-muted uppercase tracking-wider mt-1">Critical Incidents</p>
-        </NeuCard>
-        <NeuCard className="p-6 text-center">
-          {dbStatus === 'online' ? (
-            <Database className="w-8 h-8 text-emerald-500 mx-auto mb-2 opacity-80" />
-          ) : (
-            <ServerCrash className="w-8 h-8 text-red-500 mx-auto mb-2 opacity-80 animate-pulse" />
-          )}
-          <h3 className={`text-3xl font-bold ${dbStatus === 'online' ? 'text-text' : 'text-red-500'}`}>
-            {dbStatus === 'online' ? '99.9%' : 'OFFLINE'}
-          </h3>
-          <p className="text-xs font-medium text-text-muted uppercase tracking-wider mt-1">System Status</p>
-        </NeuCard>
-      </div>
-
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <NeuCard className="p-6">
-          <h3 className="text-lg font-bold text-text mb-4 border-b border-text-muted/20 pb-2 flex items-center justify-between">
-            <span className="flex items-center gap-2">
-              <Megaphone className="w-5 h-5 text-accent" />
-              Send Emergency Broadcast
-            </span>
-            {!isConfirming && selectedTemplate === 'custom_new' && !isSavingTemplate && (
-              <button 
-                onClick={() => setIsSavingTemplate(true)}
-                className="text-xs flex items-center gap-1 text-accent hover:text-accent/80 transition-colors"
-              >
-                <Save className="w-4 h-4" /> Save as Template
-              </button>
-            )}
-          </h3>
-          
-          <div className="space-y-4">
-            {!isConfirming ? (
-              <>
-                {isSavingTemplate && (
-                  <div className="p-3 bg-accent/10 border border-accent/20 rounded-md mb-4 flex gap-2">
-                    <input 
-                      type="text" 
-                      placeholder="Template Name..." 
-                      value={newTemplateName}
-                      onChange={e => setNewTemplateName(e.target.value)}
-                      className="flex-1 bg-background border border-text-muted/20 text-text p-2 text-sm rounded outline-none focus:border-accent"
-                    />
-                    <NeuButton onClick={saveCustomTemplate} disabled={!newTemplateName.trim()} className="px-4 py-2">Save</NeuButton>
-                    <NeuButton variant="glass" onClick={() => setIsSavingTemplate(false)} className="px-3 py-2">Cancel</NeuButton>
-                  </div>
-                )}
-                <div>
-                  <label className="text-xs font-bold font-mono text-text-muted uppercase tracking-widest mb-2 block">Template</label>
-                  <select 
-                    value={selectedTemplate}
-                    onChange={(e) => handleTemplateChange(e.target.value)}
-                    className="w-full bg-background border border-text-muted/20 text-text p-3 rounded-md outline-none focus:border-accent"
-                  >
-                    {allTemplates.map(t => (
-                      <option key={t.id} value={t.id}>{t.name}</option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="grid grid-cols-2 gap-4">
-                  <div>
-                    <label className="text-xs font-bold font-mono text-text-muted uppercase tracking-widest mb-2 block">Type / Category</label>
-                    <input 
-                      type="text"
-                      value={bType}
-                      onChange={(e) => setBType(e.target.value)}
-                      className="w-full bg-background border border-text-muted/20 text-text p-3 rounded-md outline-none focus:border-accent"
-                      placeholder="e.g. Medical"
-                    />
-                  </div>
-                  <div>
-                    <label className="text-xs font-bold font-mono text-text-muted uppercase tracking-widest mb-2 block">Severity</label>
-                    <div className="relative">
-                      <div className="absolute inset-y-0 left-3 flex items-center pointer-events-none">
-                        {bSeverity === 'Critical' && <AlertTriangle className="w-4 h-4 text-red-500" />}
-                        {bSeverity === 'High' && <AlertTriangle className="w-4 h-4 text-orange-500" />}
-                        {bSeverity === 'Medium' && <AlertCircle className="w-4 h-4 text-amber-500" />}
-                        {bSeverity === 'Low' && <Info className="w-4 h-4 text-blue-500" />}
-                      </div>
-                      <select 
-                        value={bSeverity}
-                        onChange={(e) => setBSeverity(e.target.value as any)}
-                        className={`w-full bg-background border text-text p-3 pl-10 rounded-md outline-none transition-colors
-                          ${bSeverity === 'Critical' ? 'border-red-500/50 focus:border-red-500 shadow-[0_0_10px_rgba(239,68,68,0.2)] text-red-500 font-bold' :
-                          bSeverity === 'High' ? 'border-orange-500/50 focus:border-orange-500 text-orange-500 font-bold' :
-                          bSeverity === 'Medium' ? 'border-amber-500/50 focus:border-amber-500 text-amber-500' :
-                          'border-blue-500/50 focus:border-blue-500 text-blue-500'}
-                        `}
-                      >
-                        <option value="Low" className="text-text">Low (Advisory)</option>
-                        <option value="Medium" className="text-text">Medium (Caution)</option>
-                        <option value="High" className="text-text">High (Immediate Threat)</option>
-                        <option value="Critical" className="text-text">Critical (Catastrophic)</option>
-                      </select>
-                    </div>
-                  </div>
-                </div>
-
-                <div>
-                  <label className="text-xs font-bold font-mono text-text-muted uppercase tracking-widest mb-2 block">Message / Instructions</label>
-                  <textarea 
-                    value={bMessage}
-                    onChange={(e) => setBMessage(e.target.value)}
-                    className="w-full bg-background border border-text-muted/20 text-text p-3 rounded-md outline-none focus:border-accent resize-none h-24"
-                    placeholder="Enter specific instructions or details..."
-                  ></textarea>
-                </div>
-
-                <NeuButton 
-                  onClick={() => setIsConfirming(true)}
-                  className="w-full mt-4 flex items-center justify-center gap-2"
-                  disabled={!bMessage.trim() || !bType.trim()}
-                >
-                  <Send className="w-5 h-5" />
-                  Review Broadcast
-                </NeuButton>
-              </>
-            ) : (
-              <div className="p-4 border border-red-500/50 bg-red-500/5 rounded-lg space-y-4">
-                <div className="flex items-center gap-3 text-red-500">
-                  <AlertTriangle className="w-6 h-6 animate-pulse" />
-                  <h4 className="font-bold">Confirm Broadcast Dispatch</h4>
-                </div>
-                <p className="text-sm text-text-muted">
-                  You are about to dispatch a global emergency broadcast. This will interrupt regular operations for active users.
-                </p>
-                <div className="bg-background p-3 rounded border border-text-muted/10 text-sm space-y-2">
-                  <p><strong>Type:</strong> {bType}</p>
-                  <p><strong>Severity:</strong> <span className={bSeverity === 'Critical' ? 'text-red-500 font-bold' : ''}>{bSeverity}</span></p>
-                  <div>
-                    <strong>Message:</strong>
-                    <p className="text-text-muted mt-1 bg-text-muted/5 p-2 rounded">{bMessage}</p>
-                  </div>
-                </div>
-                <label className="flex items-center gap-2 cursor-pointer mt-2 select-none group">
-                  <input 
-                    type="checkbox" 
-                    checked={hasExplicitlyConfirmed} 
-                    onChange={(e) => setHasExplicitlyConfirmed(e.target.checked)}
-                    className="w-4 h-4 rounded border-text-muted text-red-500 focus:ring-red-500" 
-                  />
-                  <span className="text-sm text-text-muted font-medium group-hover:text-text transition-colors">
-                    I explicitly confirm the dispatch of this emergency broadcast
-                  </span>
-                </label>
-                <div className="flex gap-3 pt-2">
-                  <NeuButton 
-                    onClick={() => { setIsConfirming(false); setHasExplicitlyConfirmed(false); }} 
-                    className="flex-1"
-                    variant="glass"
-                  >
-                    Cancel
-                  </NeuButton>
-                  <NeuButton 
-                    onClick={handleSendBroadcast} 
-                    className="flex-1 bg-red-500/10 text-red-500 hover:bg-red-500/20"
-                    disabled={isSending || !hasExplicitlyConfirmed}
-                  >
-                    {isSending ? 'Dispatching...' : 'Dispatch Now'}
-                  </NeuButton>
-                </div>
-              </div>
-            )}
+      {/* KPI Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <NeuCard className="p-4 flex items-center gap-3.5">
+          <div className="p-2.5 rounded-xl bg-accent/12 text-accent border border-accent/25">
+            <Users className="w-5 h-5" />
+          </div>
+          <div>
+            <p className="text-2xl font-display font-extrabold text-text">{totalUsersCount}</p>
+            <p className="text-[11px] font-mono uppercase text-text-muted">Registered Users</p>
           </div>
         </NeuCard>
 
-        <div className="space-y-6">
-          <NeuCard className="p-6">
-            <div className="flex items-center justify-between border-b border-text-muted/20 pb-2 mb-4">
-              <h3 className="text-lg font-bold text-text">Active Broadcasts & Critical Incidents</h3>
-              {activeBroadcasts.length > 0 && (
-                isConfirmingClearAll ? (
-                  <div className="flex items-center gap-3">
-                    <span className="text-xs font-bold text-red-500">Are you sure?</span>
-                    <button 
+        <NeuCard className="p-4 flex items-center gap-3.5">
+          <div className="p-2.5 rounded-xl bg-red-500/12 text-red-500 border border-red-500/25">
+            <Activity className="w-5 h-5" />
+          </div>
+          <div>
+            <p className="text-2xl font-display font-extrabold text-text">{activeIncidents.length}</p>
+            <p className="text-[11px] font-mono uppercase text-text-muted">Critical ESI 1–2</p>
+          </div>
+        </NeuCard>
+
+        <NeuCard className="p-4 flex items-center gap-3.5">
+          <div className="p-2.5 rounded-xl bg-amber-500/12 text-amber-500 border border-amber-500/25">
+            <Radio className="w-5 h-5" />
+          </div>
+          <div>
+            <p className="text-2xl font-display font-extrabold text-text">{activeBroadcasts.length}</p>
+            <p className="text-[11px] font-mono uppercase text-text-muted">Active Broadcasts</p>
+          </div>
+        </NeuCard>
+
+        <NeuCard className="p-4 flex items-center gap-3.5">
+          <div
+            className={`p-2.5 rounded-xl border ${
+              dbStatus === 'online'
+                ? 'bg-emerald-500/12 text-emerald-500 border-emerald-500/25'
+                : 'bg-red-500/12 text-red-500 border-red-500/25'
+            }`}
+          >
+            {dbStatus === 'online' ? <Database className="w-5 h-5" /> : <ServerCrash className="w-5 h-5 animate-pulse" />}
+          </div>
+          <div>
+            <p className={`text-2xl font-display font-extrabold ${dbStatus === 'online' ? 'text-text' : 'text-red-500'}`}>
+              {isSandbox ? 'LOCAL' : dbStatus === 'online' ? 'ONLINE' : 'OFFLINE'}
+            </p>
+            <p className="text-[11px] font-mono uppercase text-text-muted">
+              {pendingCount > 0 ? `${pendingCount} Pending Verify` : 'All Verified'}
+            </p>
+          </div>
+        </NeuCard>
+      </div>
+
+      {/* Main Command Panels */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* Left: Broadcast Composer + System Config */}
+        <div className="lg:col-span-5 space-y-6">
+          <NeuCard className="space-y-4">
+            <div className="flex items-center justify-between border-b border-border pb-3">
+              <h2 className="text-base font-display font-bold text-text flex items-center gap-2">
+                <Megaphone className="w-5 h-5 text-accent" /> Emergency Broadcast Composer
+              </h2>
+              <div className="flex items-center gap-2">
+                {selectedCustomTemplate && (
+                  <button
+                    type="button"
+                    onClick={() => deleteCustomTemplate(selectedCustomTemplate.id)}
+                    className="text-xs text-red-500 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" /> Delete
+                  </button>
+                )}
+                {!isSavingTemplate && (
+                  <button
+                    type="button"
+                    onClick={() => setIsSavingTemplate(true)}
+                    className="text-xs text-accent hover:underline inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Save className="w-3.5 h-3.5" /> Save Template
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {isSavingTemplate && (
+              <div className="p-3 rounded-xl bg-accent/10 border border-accent/25 flex gap-2">
+                <input
+                  type="text"
+                  placeholder="Template name..."
+                  value={newTemplateName}
+                  onChange={(e) => setNewTemplateName(e.target.value)}
+                  className="glass-input py-1.5 text-xs flex-1"
+                />
+                <NeuButton variant="primary" onClick={saveCustomTemplate} className="px-3 py-1.5 text-[11px]">
+                  Save
+                </NeuButton>
+                <NeuButton variant="neu-flat" onClick={() => setIsSavingTemplate(false)} className="px-2.5 py-1.5 text-[11px]">
+                  Cancel
+                </NeuButton>
+              </div>
+            )}
+
+            <div>
+              <label htmlFor="admin-tmpl" className="block text-[11px] font-mono uppercase text-text-muted mb-1">
+                Template
+              </label>
+              <select
+                id="admin-tmpl"
+                value={selectedTemplate}
+                onChange={(e) => handleTemplateChange(e.target.value)}
+                className="glass-input text-sm py-2"
+              >
+                {allTemplates.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="admin-btype" className="block text-[11px] font-mono uppercase text-text-muted mb-1">
+                  Category
+                </label>
+                <input
+                  id="admin-btype"
+                  type="text"
+                  value={bType}
+                  onChange={(e) => setBType(e.target.value)}
+                  placeholder="e.g. Evacuation"
+                  className="glass-input text-sm py-2"
+                />
+              </div>
+              <div>
+                <label htmlFor="admin-bsev" className="block text-[11px] font-mono uppercase text-text-muted mb-1">
+                  Severity
+                </label>
+                <select
+                  id="admin-bsev"
+                  value={bSeverity}
+                  onChange={(e) => setBSeverity(e.target.value as EmergencyBroadcast['severity'])}
+                  className="glass-input text-sm py-2"
+                >
+                  <option value="Low">Low (Advisory)</option>
+                  <option value="Medium">Medium (Caution)</option>
+                  <option value="High">High (Immediate)</option>
+                  <option value="Critical">Critical (Catastrophic)</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="admin-bmsg" className="block text-[11px] font-mono uppercase text-text-muted mb-1">
+                Public Instructions
+              </label>
+              <textarea
+                id="admin-bmsg"
+                value={bMessage}
+                onChange={(e) => setBMessage(e.target.value)}
+                placeholder="Enter authoritative guidance for citizens and responders..."
+                className="glass-input text-sm h-24 resize-none"
+              />
+            </div>
+
+            <label className="flex items-center gap-2 text-xs text-text-muted cursor-pointer">
+              <input
+                type="checkbox"
+                checked={attachGps}
+                onChange={(e) => setAttachGps(e.target.checked)}
+                className="w-4 h-4"
+              />
+              Tag with command GPS coordinates (triggers 5 km proximity highlight)
+            </label>
+
+            <NeuButton
+              variant="danger"
+              className="w-full"
+              disabled={!bType.trim() || !bMessage.trim()}
+              onClick={() => setIsConfirming(true)}
+            >
+              <Send className="w-4 h-4" /> Review &amp; Dispatch Broadcast
+            </NeuButton>
+          </NeuCard>
+
+          {/* System Governance Config */}
+          <NeuCard className="space-y-5">
+            <div className="flex items-center justify-between border-b border-border pb-3">
+              <h2 className="text-base font-display font-bold text-text flex items-center gap-2">
+                <Settings className="w-5 h-5 text-accent" /> AI &amp; Dispatch Governance
+              </h2>
+              {savingConfig && (
+                <span className="text-xs text-emerald-500 font-mono flex items-center gap-1">
+                  <CheckCircle2 className="w-3.5 h-3.5" /> Saved
+                </span>
+              )}
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <div>
+                  <p className="text-sm font-bold text-text">AI Triage Strictness</p>
+                  <p className="text-xs text-text-muted">Applies live to both Local Gemma &amp; Cloud Gemini triage</p>
+                </div>
+                <span className="text-xs font-mono font-bold text-accent uppercase">
+                  {systemConfig.triageStrictness}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-2 pt-1">
+                {(['Lenient', 'Standard', 'Strict'] as TriageStrictness[]).map((level) => (
+                  <NeuButton
+                    key={level}
+                    active={systemConfig.triageStrictness === level}
+                    onClick={() => persistSystemConfig({ triageStrictness: level }, 'strictness')}
+                    className="py-2 text-[11px]"
+                  >
+                    {level}
+                  </NeuButton>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-3 pt-3 border-t border-border">
+              <div>
+                <p className="text-sm font-bold text-text">Auto-Dispatch Recon on ESI 1</p>
+                <p className="text-xs text-text-muted">Immediately flags ESI Level 1 SOS cases as Dispatched (Recon)</p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={systemConfig.autoDispatch}
+                onClick={() =>
+                  persistSystemConfig({ autoDispatch: !systemConfig.autoDispatch }, 'autodispatch')
+                }
+                className={`w-12 h-6 rounded-full relative transition-colors cursor-pointer shrink-0 border ${
+                  systemConfig.autoDispatch
+                    ? 'bg-accent border-accent'
+                    : 'bg-surface-inset border-border-strong'
+                }`}
+              >
+                <span
+                  className={`block w-4 h-4 rounded-full bg-white shadow-sm absolute top-0.5 transition-all ${
+                    systemConfig.autoDispatch ? 'left-[26px]' : 'left-[3px]'
+                  }`}
+                />
+              </button>
+            </div>
+          </NeuCard>
+        </div>
+
+        {/* Right: Active Broadcasts & Critical Incidents + Responder Verification */}
+        <div className="lg:col-span-7 space-y-6">
+          <NeuCard className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
+              <h2 className="text-base font-display font-bold text-text">
+                Active Broadcasts &amp; Critical Incidents
+              </h2>
+              {activeBroadcasts.length > 0 &&
+                (isConfirmingClearAll ? (
+                  <div className="flex items-center gap-2 text-xs">
+                    <button
+                      type="button"
                       onClick={handleClearAllAlerts}
-                      className="text-xs px-2 py-1 bg-red-500/20 text-red-500 font-bold border border-red-500/30 rounded hover:bg-red-500/30 transition-colors"
+                      className="px-2.5 py-1 rounded-lg bg-red-600 text-white font-bold cursor-pointer"
                     >
-                      Yes, Clear All
+                      Confirm Clear All ({activeBroadcasts.length})
                     </button>
-                    <button 
+                    <button
+                      type="button"
                       onClick={() => setIsConfirmingClearAll(false)}
-                      className="text-xs px-2 py-1 text-text-muted hover:text-text transition-colors"
+                      className="text-text-muted hover:text-text cursor-pointer"
                     >
                       Cancel
                     </button>
                   </div>
                 ) : (
-                  <button 
+                  <button
+                    type="button"
                     onClick={() => setIsConfirmingClearAll(true)}
-                    className="text-xs px-3 py-1 bg-red-500/10 border border-red-500/20 text-red-500 rounded font-bold hover:bg-red-500/20 transition-colors"
+                    className="text-xs font-mono font-bold text-red-500 hover:underline cursor-pointer"
                   >
                     Clear All Broadcasts
                   </button>
-                )
-              )}
+                ))}
             </div>
-            <div className="space-y-3">
-              {activeBroadcasts.length === 0 && activeIncidents.length === 0 ? (
-                <p className="text-sm text-text-muted italic">No active broadcasts or incidents.</p>
-              ) : (
-                <>
-                {activeBroadcasts.map(broadcast => {
-                  const isMonitoring = monitoringAlertId === broadcast.id;
+
+            {activeBroadcasts.length === 0 && activeIncidents.length === 0 ? (
+              <p className="text-sm text-text-muted italic py-4 text-center">
+                No active broadcasts or critical ESI 1–2 incidents.
+              </p>
+            ) : (
+              <div className="space-y-2.5 max-h-[380px] overflow-y-auto pr-1">
+                {activeBroadcasts.map((b) => {
+                  const isMon = monitoringAlertId === b.id;
                   return (
-                    <div key={broadcast.id} className={`flex flex-col gap-2 p-3 rounded-lg border transition-all ${
-                      isMonitoring ? 'bg-background shadow-md border-accent/50' : 'bg-surface border-border'
-                    }`}>
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-3">
-                          <div className={`w-2 h-2 rounded-full ${isMonitoring ? 'animate-pulse' : ''} ${
-                            broadcast.severity === 'Critical' ? 'bg-red-500' :
-                            broadcast.severity === 'High' ? 'bg-orange-500' :
-                            broadcast.severity === 'Medium' ? 'bg-amber-500' : 'bg-blue-500'
-                          }`}></div>
-                          <div>
-                            <p className="text-sm font-bold text-text">{broadcast.type} Alert (Broadcast)</p>
-                            <p className="text-xs text-text-muted">Reported {new Date(broadcast.timestamp).toLocaleTimeString()}</p>
+                    <div
+                      key={b.id}
+                      className={`p-3 rounded-xl border transition-all ${
+                        isMon ? 'border-accent bg-accent/8' : 'border-border bg-surface-inset/50'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span
+                            className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                              b.severity === 'Critical'
+                                ? 'bg-red-500'
+                                : b.severity === 'High'
+                                  ? 'bg-orange-500'
+                                  : b.severity === 'Medium'
+                                    ? 'bg-amber-500'
+                                    : 'bg-sky-500'
+                            }`}
+                          />
+                          <div className="min-w-0">
+                            <p className="text-sm font-bold text-text truncate">{b.type} · Broadcast</p>
+                            <p className="text-[11px] font-mono text-text-muted">
+                              {b.severity} · {formatRelativeTime(b.timestamp)}
+                            </p>
                           </div>
                         </div>
-                        <div className="flex items-center gap-2">
-                          <button 
-                            onClick={() => setMonitoringAlertId(isMonitoring ? null : broadcast.id)}
-                            className={`text-xs font-bold px-3 py-1 rounded border transition-colors ${
-                              isMonitoring 
-                                ? 'bg-accent text-white border-accent' 
-                                : broadcast.severity === 'Critical' ? 'bg-red-500/10 text-red-500 border-red-500/20 hover:bg-red-500/20' :
-                                  broadcast.severity === 'High' ? 'bg-orange-500/10 text-orange-500 border-orange-500/20 hover:bg-orange-500/20' :
-                                  broadcast.severity === 'Medium' ? 'bg-amber-500/10 text-amber-500 border-amber-500/20 hover:bg-amber-500/20' : 
-                                  'bg-blue-500/10 text-blue-500 border-blue-500/20 hover:bg-blue-500/20'
-                          }`}>
-                            {isMonitoring ? 'Monitoring...' : 'Monitor'}
-                          </button>
-                          <button 
-                            onClick={(e) => handleClearAlert(broadcast.id, e)}
-                            className="text-text-muted hover:text-red-500 transition-colors p-1"
-                            title="Clear Alert"
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setMonitoringAlertId(isMon ? null : b.id)}
+                            className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border cursor-pointer transition-colors ${
+                              isMon
+                                ? 'bg-accent text-accent-fg border-accent'
+                                : 'bg-surface border-border text-text-muted hover:text-text'
+                            }`}
                           >
-                            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+                            {isMon ? 'Hide' : 'Inspect'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleClearAlert(b.id)}
+                            aria-label={`Clear broadcast ${b.type}`}
+                            className="p-1.5 text-text-muted hover:text-red-500 cursor-pointer"
+                          >
+                            <X className="w-4 h-4" />
                           </button>
                         </div>
                       </div>
-                      
-                      {isMonitoring && broadcast.message && (
-                        <div className="mt-2 text-sm text-text bg-background border border-border p-3 rounded-md">
-                          <p className="font-bold text-xs uppercase tracking-wider text-text-muted mb-1">Broadcast Content</p>
-                          <p>{broadcast.message}</p>
-                          <div className="mt-3 flex gap-4 text-xs font-medium text-text-muted">
-                            <span className="flex items-center gap-1"><Activity className="w-3 h-3"/> Active global event</span>
-                            <span className="flex items-center gap-1"><Users className="w-3 h-3"/> Reached {totalUsersCount} devices</span>
-                          </div>
-                        </div>
-                      )}
-                      
-                      {!isMonitoring && broadcast.message && (
-                        <p className="text-xs text-text-muted ml-5 border-l-2 border-border pl-2 line-clamp-1">{broadcast.message}</p>
+                      {b.message && (
+                        <p className={`text-xs text-text-muted mt-2 pl-5 ${isMon ? '' : 'line-clamp-1'}`}>
+                          {b.message}
+                        </p>
                       )}
                     </div>
                   );
                 })}
 
-                {activeIncidents.map(incident => (
-                  <div key={incident.id} className="flex flex-col gap-2 p-3 rounded-lg border bg-surface border-border transition-all">
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-3">
-                        <div className="w-2 h-2 rounded-full bg-red-500"></div>
-                        <div>
-                          <p className="text-sm font-bold text-text">Critical Triage: {incident.specialty}</p>
-                          <p className="text-xs text-text-muted">Reported {new Date(incident.timestamp).toLocaleTimeString()}</p>
+                {activeIncidents.map((inc) => (
+                  <div
+                    key={inc.id}
+                    className="p-3 rounded-xl border border-red-500/25 bg-red-500/5 space-y-2"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="text-[11px] font-mono font-extrabold px-2 py-0.5 rounded bg-red-600 text-white">
+                          ESI {inc.esiScore}
+                        </span>
+                        <div className="min-w-0">
+                          <p className="text-sm font-bold text-text truncate">{inc.specialty || 'Emergency'}</p>
+                          <p className="text-[11px] font-mono text-text-muted">
+                            #{inc.id.slice(0, 8)} · {formatRelativeTime(inc.timestamp)}
+                          </p>
                         </div>
                       </div>
-                      <div className="flex items-center gap-2">
-                        {incident.assignedResponderId ? (
-                          <span className="text-xs font-bold px-3 py-1 rounded border bg-emerald-500/10 text-emerald-500 border-emerald-500/20">
-                            Assigned: {incident.assignedResponderId}
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {inc.assignedResponderId ? (
+                          <span className="text-[11px] font-mono font-bold px-2.5 py-1 rounded-lg bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30">
+                            {inc.assignedResponderName || inc.assignedResponderId}
                           </span>
-                        ) : (
-                          assigningResponderFor === incident.id ? (
-                            <div className="flex items-center gap-2">
-                              <input 
-                                type="text"
-                                value={responderIdInput}
-                                onChange={(e) => setResponderIdInput(e.target.value)}
-                                placeholder="Responder ID..."
-                                className="text-xs p-1 rounded bg-background border border-text-muted/20 text-text outline-none focus:border-accent w-24"
-                                autoFocus
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter') handleAssignResponderSubmit(incident.id);
-                                  if (e.key === 'Escape') setAssigningResponderFor(null);
-                                }}
-                              />
-                              <button 
-                                onClick={() => handleAssignResponderSubmit(incident.id)}
-                                className="text-xs font-bold px-2 py-1 rounded bg-accent text-white hover:bg-accent/80 transition-colors"
-                              >
-                                Save
-                              </button>
-                              <button 
-                                onClick={() => setAssigningResponderFor(null)}
-                                className="text-xs font-bold px-2 py-1 rounded text-text-muted hover:text-text transition-colors"
-                              >
-                                Cancel
-                              </button>
-                            </div>
-                          ) : (
-                            <button 
-                              onClick={() => handleAssignResponderInit(incident.id)}
-                              className="text-xs font-bold px-3 py-1 rounded border bg-accent/10 text-accent border-accent/20 hover:bg-accent/20 transition-colors"
+                        ) : assigningResponderFor === inc.id ? (
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              value={responderIdInput}
+                              onChange={(e) => setResponderIdInput(e.target.value)}
+                              placeholder="Unit / UID"
+                              className="glass-input py-1 px-2 text-xs w-28 font-mono"
+                              autoFocus
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') handleAssignResponderSubmit(inc.id);
+                                if (e.key === 'Escape') setAssigningResponderFor(null);
+                              }}
+                            />
+                            <NeuButton
+                              variant="primary"
+                              className="px-2.5 py-1 text-[10px]"
+                              onClick={() => handleAssignResponderSubmit(inc.id)}
                             >
-                              Assign Responder
-                            </button>
-                          )
+                              Send
+                            </NeuButton>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAssigningResponderFor(inc.id);
+                              setResponderIdInput('');
+                            }}
+                            className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-accent/15 text-accent border border-accent/30 hover:bg-accent hover:text-accent-fg transition-colors cursor-pointer"
+                          >
+                            Assign Unit
+                          </button>
                         )}
-                        <button 
-                          onClick={(e) => handleClearIncident(incident.id, e)}
-                          className="text-text-muted hover:text-red-500 transition-colors p-1"
-                          title="Clear Incident"
+                        <button
+                          type="button"
+                          onClick={() => handleClearIncident(inc.id)}
+                          aria-label={`Remove incident ${inc.id}`}
+                          className="p-1.5 text-text-muted hover:text-red-500 cursor-pointer"
                         >
-                          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+                          <X className="w-4 h-4" />
                         </button>
                       </div>
                     </div>
-                    {incident.symptoms && (
-                      <p className="text-xs text-text-muted ml-5 border-l-2 border-border pl-2 line-clamp-1">{incident.symptoms}</p>
-                    )}
+                    <p className="text-xs text-text-muted line-clamp-2">{inc.symptoms}</p>
                   </div>
                 ))}
-                </>
-              )}
-            </div>
+              </div>
+            )}
           </NeuCard>
 
-          <NeuCard className="p-6">
-            <h3 className="text-lg font-bold text-text mb-4 flex items-center justify-between border-b border-text-muted/20 pb-2">
-              <span className="flex items-center gap-2">
-                <Settings className="w-5 h-5 text-text-muted" />
-                System Configuration
-              </span>
-              {savingConfig && <span className="text-xs text-emerald-500 font-medium flex items-center gap-1"><CheckCircle2 className="w-3 h-3"/> Saved</span>}
-            </h3>
-            <div className="space-y-6">
-              <div className="flex flex-col gap-2">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <p className="text-sm font-bold text-text">AI Triage Strictness</p>
-                    <p className="text-xs text-text-muted">Adjust Edge AI evaluation threshold</p>
-                  </div>
-                  <span className="text-sm font-bold text-accent">{triageStrictness}</span>
-                </div>
-                <div className="px-2 mt-2">
-                  <input
-                    type="range"
-                    min="1"
-                    max="3"
-                    step="1"
-                    value={triageStrictness === 'Lenient' ? 1 : triageStrictness === 'Standard' ? 2 : 3}
-                    onChange={(e) => {
-                      const val = parseInt(e.target.value);
-                      handleStrictnessChange(val === 1 ? 'Lenient' : val === 2 ? 'Standard' : 'Strict');
-                    }}
-                    className="w-full h-2 rounded-lg cursor-pointer accent-accent"
-                  />
-                  <div className="flex justify-between text-[10px] uppercase tracking-wider text-text-muted mt-2 font-bold px-1 select-none">
-                    <span onClick={() => handleStrictnessChange('Lenient')} className={`cursor-pointer ${triageStrictness === 'Lenient' ? 'text-accent' : 'hover:text-text'}`}>Lenient</span>
-                    <span onClick={() => handleStrictnessChange('Standard')} className={`cursor-pointer ${triageStrictness === 'Standard' ? 'text-accent' : 'hover:text-text'}`}>Standard</span>
-                    <span onClick={() => handleStrictnessChange('Strict')} className={`cursor-pointer ${triageStrictness === 'Strict' ? 'text-accent' : 'hover:text-text'}`}>Strict</span>
-                  </div>
-                </div>
-              </div>
-              <div 
-                className="flex items-center justify-between p-3 rounded-lg border border-border bg-background transition-colors hover:bg-surface cursor-pointer group" 
-                onClick={toggleAutoDispatch}
-              >
-                <div>
-                  <p className="text-sm font-bold text-text group-hover:text-accent transition-colors">Auto-Dispatch Drones</p>
-                  <p className="text-xs text-text-muted">Automatically send recon based on ESI &lt; 2</p>
-                </div>
-                <div 
-                  className={`w-14 h-7 flex items-center rounded-full relative transition-colors duration-300 p-1 cursor-pointer ring-2 ${autoDispatch ? 'bg-accent ring-accent/30' : 'bg-surface/50 ring-border'}`}>
-                  <div 
-                    className={`w-5 h-5 rounded-full shadow-md transition-all duration-300 transform ${autoDispatch ? 'bg-background translate-x-7' : 'bg-text-muted/50 translate-x-0'}`}
-                  />
-                </div>
+          {/* Responder Verification Queue */}
+          <NeuCard className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-3">
+              <h2 className="text-base font-display font-bold text-text flex items-center gap-2">
+                <Users className="w-5 h-5 text-accent" /> Responder Verification Queue
+              </h2>
+              <div className="flex gap-1 bg-surface-inset p-1 rounded-xl border border-border">
+                {(['all', 'pending', 'verified'] as const).map((tab) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    onClick={() => setResponderFilter(tab)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold capitalize cursor-pointer ${
+                      responderFilter === tab ? 'bg-accent text-accent-fg' : 'text-text-muted hover:text-text'
+                    }`}
+                  >
+                    {tab}
+                  </button>
+                ))}
               </div>
             </div>
+
+            <div className="relative">
+              <label htmlFor="admin-resp-search" className="sr-only">Search responders</label>
+              <Search className="w-4 h-4 text-text-muted absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
+              <input
+                id="admin-resp-search"
+                type="search"
+                value={responderSearch}
+                onChange={(e) => setResponderSearch(e.target.value)}
+                placeholder="Search by name, license/key, or role..."
+                className="glass-input pl-9 py-2 text-xs"
+              />
+            </div>
+
+            {filteredResponders.length === 0 ? (
+              <p className="text-xs text-text-muted italic py-3 text-center">
+                No responder accounts match this filter.
+              </p>
+            ) : (
+              <div className="space-y-2.5">
+                {filteredResponders.map((u) => {
+                  const verified = u.verified === true;
+                  return (
+                    <div
+                      key={u.id}
+                      className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl border border-border bg-surface-inset/50"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-sm font-bold text-text">
+                          {u.fullName || 'Unnamed Responder'}{' '}
+                          <span className="text-xs font-mono text-accent">({u.role})</span>
+                        </p>
+                        <p className="text-xs font-mono text-text-muted truncate">
+                          Credential: <strong className="text-text">{u.accessKey || 'None'}</strong>
+                          {u.email ? ` · ${u.email}` : ''}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span
+                          className={`text-[10px] font-mono font-bold uppercase px-2 py-1 rounded border ${
+                            verified
+                              ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 border-emerald-500/30'
+                              : 'bg-amber-500/12 text-amber-600 dark:text-amber-400 border-amber-500/30'
+                          }`}
+                        >
+                          {verified ? 'Verified' : 'Pending'}
+                        </span>
+                        <NeuButton
+                          variant={verified ? 'neu-flat' : 'primary'}
+                          disabled={verifyingUserId === u.id}
+                          onClick={() => handleSetUserVerified(u.id, !verified)}
+                          className={`px-3 py-1.5 text-[11px] ${
+                            verified ? 'text-red-500 border-red-500/30 hover:bg-red-500/10' : ''
+                          }`}
+                        >
+                          {verifyingUserId === u.id ? 'Saving...' : verified ? 'Revoke' : 'Verify'}
+                        </NeuButton>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </NeuCard>
         </div>
       </div>
 
-      <NeuCard className="p-6 mt-6">
-        <h3 className="text-lg font-bold text-text mb-4 flex items-center gap-2 border-b border-text-muted/20 pb-2">
-          <Users className="w-5 h-5 text-accent" />
-          Responder Verification
-        </h3>
-        {responderUsers.length === 0 ? (
-          <p className="text-sm text-text-muted italic">No Doctor or NGO accounts registered yet.</p>
-        ) : (
-          <div className="space-y-3">
-            {responderUsers.map((u) => {
-              const verified = u.verified === true;
-              return (
-                <div key={u.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3 rounded-lg border bg-surface border-border">
-                  <div>
-                    <p className="text-sm font-bold text-text">
-                      {u.fullName || 'Unnamed User'}{' '}
-                      <span className="text-xs font-mono text-text-muted">({u.role})</span>
-                    </p>
-                    <p className="text-xs text-text-muted font-mono">
-                      Credential: {u.accessKey || 'None provided'}
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className={`text-[10px] font-bold uppercase tracking-wider px-2 py-1 rounded border ${
-                      verified
-                        ? 'bg-emerald-500/10 text-emerald-500 border-emerald-500/20'
-                        : 'bg-amber-500/10 text-amber-500 border-amber-500/20'
-                    }`}>
-                      {verified ? 'Verified' : 'Pending'}
-                    </span>
-                    <button
-                      onClick={() => handleSetUserVerified(u.id, !verified)}
-                      disabled={verifyingUserId === u.id}
-                      className={`text-xs font-bold px-3 py-1 rounded border transition-colors disabled:opacity-50 ${
-                        verified
-                          ? 'bg-red-500/10 text-red-500 border-red-500/20 hover:bg-red-500/20'
-                          : 'bg-emerald-500/10 text-emerald-500 border-emerald-500/20 hover:bg-emerald-500/20'
-                      }`}
-                    >
-                      {verifyingUserId === u.id ? 'Saving...' : verified ? 'Revoke' : 'Verify'}
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </NeuCard>
-
-      <NeuCard className="p-6 mt-6">
-        <h3 className="text-lg font-bold text-text mb-4 flex items-center gap-2 border-b border-text-muted/20 pb-2">
-          <Activity className="w-5 h-5 text-accent" />
-          Tactical Action Map
-        </h3>
-        <MapView 
+      {/* Tactical Action Map */}
+      <NeuCard className="space-y-3">
+        <h2 className="text-base font-display font-bold text-text flex items-center gap-2">
+          <Activity className="w-5 h-5 text-accent" /> Global Tactical Action Map
+        </h2>
+        <MapView
+          className="h-[420px]"
+          userLocation={userLocation}
+          isSandbox={isSandbox}
           onItemAction={(id, type) => {
             if (type === 'incident') {
-              handleAssignResponderInit(id);
-              window.scrollTo({ top: 300, behavior: 'smooth' });
-            } else {
-              // Scroll to broadcasts list to manage it
-               window.scrollTo({ top: 300, behavior: 'smooth' });
+              setAssigningResponderFor(id);
+              setResponderIdInput('');
+              showToast({
+                title: `Ready to assign unit to #${id.slice(0, 8)}`,
+                description: 'Enter Responder Unit ID in the Critical Incidents list above.',
+                tone: 'info',
+              });
             }
-          }} 
-          actionLabel="Dispatch"
+          }}
+          actionLabel="Dispatch Unit"
         />
       </NeuCard>
+
+      {/* Native <dialog> Broadcast Dispatch Confirmation */}
+      <ModalDialog
+        open={isConfirming}
+        onClose={() => {
+          setIsConfirming(false);
+          setHasExplicitlyConfirmed(false);
+        }}
+        title="Confirm Global Emergency Broadcast"
+        subtitle="Interrupts all active connected operators"
+        icon={<AlertTriangle className="w-6 h-6 text-red-500" />}
+        maxWidthClass="max-w-md"
+      >
+        <div className="space-y-4">
+          <div className="p-3.5 rounded-xl bg-surface-inset border border-border text-sm space-y-1.5">
+            <p>
+              <strong>Category:</strong> {bType}
+            </p>
+            <p>
+              <strong>Severity:</strong>{' '}
+              <span className={bSeverity === 'Critical' ? 'text-red-500 font-bold' : 'font-semibold'}>
+                {bSeverity}
+              </span>
+            </p>
+            <p className="text-text-muted pt-1 border-t border-border">{bMessage}</p>
+          </div>
+
+          <label className="flex items-start gap-2.5 text-xs text-text cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={hasExplicitlyConfirmed}
+              onChange={(e) => setHasExplicitlyConfirmed(e.target.checked)}
+              className="w-4 h-4 mt-0.5"
+            />
+            <span>I explicitly authorize transmitting this emergency broadcast to active operators.</span>
+          </label>
+
+          <div className="flex gap-3 pt-1">
+            <NeuButton
+              variant="neu-flat"
+              className="flex-1"
+              autoFocus
+              onClick={() => {
+                setIsConfirming(false);
+                setHasExplicitlyConfirmed(false);
+              }}
+            >
+              Cancel
+            </NeuButton>
+            <NeuButton
+              variant="danger"
+              className="flex-1"
+              disabled={isSending || !hasExplicitlyConfirmed}
+              onClick={handleSendBroadcast}
+            >
+              {isSending ? 'Transmitting...' : 'Dispatch Now'}
+            </NeuButton>
+          </div>
+        </div>
+      </ModalDialog>
     </div>
   );
 }
-

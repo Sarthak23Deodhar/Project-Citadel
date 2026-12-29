@@ -78,9 +78,14 @@ service cloud.firestore {
       allow delete: if isAdmin() || isVerifiedNGO();
     }
 
+    match /resources/system_config {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+    }
+
     match /resources/{docId} {
       allow read: if isSignedIn();
-      allow write: if isAdmin() || isVerifiedNGO();
+      allow write: if isAdmin() || (docId != 'system_config' && isVerifiedNGO());
     }
 
     match /responder_locations/{userId} {
