@@ -27,6 +27,7 @@ import {
 } from '@/src/lib/auditLog';
 import { showToast } from '@/src/lib/toast';
 import { formatRelativeTime } from '@/src/lib/geo';
+import { isAppCheckEnabled } from '@/src/lib/firebase';
 
 interface SecurityModalProps {
   open: boolean;
@@ -117,6 +118,8 @@ export function SecurityModal({
 
   const isSecureContext = typeof window !== 'undefined' && window.isSecureContext;
 
+  const appCheckActive = isAppCheckEnabled();
+
   const postureChecks = [
     {
       label: 'Transport Security (TLS / Secure Context)',
@@ -127,6 +130,13 @@ export function SecurityModal({
       label: 'ECDSA P-256 Device Packet Signing',
       ok: vaultStatus.cryptoSupported,
       detail: `Device Fingerprint: ${deviceFingerprint}`,
+    },
+    {
+      label: 'Firebase App Check (Bot Attestation)',
+      ok: appCheckActive,
+      detail: appCheckActive
+        ? 'reCAPTCHA v3 token attached via X-Firebase-AppCheck'
+        : 'Optional in dev — set VITE_FIREBASE_APPCHECK_SITE_KEY in prod',
     },
     {
       label: 'API Bearer JWT & Prompt-Injection Guard',

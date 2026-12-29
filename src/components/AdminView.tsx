@@ -19,6 +19,9 @@ import {
   Radio,
   Search,
   RotateCcw,
+  Globe,
+  Loader2,
+  Upload,
 } from 'lucide-react';
 import { db, auth } from '../lib/firebase';
 import {
@@ -38,6 +41,12 @@ import { MapView } from './MapView';
 import { resetSandboxData, subscribeSandbox, updateSandbox } from '../lib/localDemoStore';
 import { formatRelativeTime } from '../lib/geo';
 import { recordSecurityEvent } from '../lib/auditLog';
+import {
+  capAlertToBroadcast,
+  mapCapSeverityToBroadcast,
+  parseCapXmlFeed,
+  type CapParsedAlert,
+} from '../lib/capProtocol';
 import type { EmergencyBroadcast, PatientRecord, SystemConfig, TriageStrictness, UserProfile } from '../types';
 
 interface BroadcastTemplate {
@@ -115,6 +124,13 @@ export function AdminView({ systemConfig, userLocation, isSandbox = false }: Adm
   const [savingConfig, setSavingConfig] = useState<string | null>(null);
   const [assigningResponderFor, setAssigningResponderFor] = useState<string | null>(null);
   const [responderIdInput, setResponderIdInput] = useState('');
+
+  // OASIS CAP 1.2 Agency Alert Import Modal
+  const [showCapModal, setShowCapModal] = useState(false);
+  const [capLoading, setCapLoading] = useState(false);
+  const [capXmlInput, setCapXmlInput] = useState('');
+  const [capAlerts, setCapAlerts] = useState<CapParsedAlert[]>([]);
+  const [capError, setCapError] = useState<string | null>(null);
 
   useEffect(() => {
     try {
@@ -448,6 +464,88 @@ export function AdminView({ systemConfig, userLocation, isSandbox = false }: Adm
   const selectedCustomTemplate = customTemplates.find((t) => t.id === selectedTemplate);
   const pendingCount = responderUsers.filter((u) => !u.verified).length;
 
+  const handleFetchCapFeed = async (source: 'noaa' | 'ndma') => {
+    setCapLoading(true);
+    setCapError(null);
+    setCapAlerts([]);
+    try {
+      const res = await fetch(`/api/cap-feed?source=${source}`);
+      const data = (await res.json()) as { ok?: boolean; alerts?: CapParsedAlert[]; error?: string };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || `Feed returned HTTP ${res.status}`);
+      }
+      setCapAlerts(data.alerts || []);
+      if ((data.alerts || []).length === 0) {
+        setCapError('No active alerts returned by this agency feed.');
+      }
+    } catch (err) {
+      setCapError(err instanceof Error ? err.message : 'Unable to reach agency CAP feed.');
+    } finally {
+      setCapLoading(false);
+    }
+  };
+
+  const handleParseCapXml = () => {
+    setCapError(null);
+    try {
+      const parsed = parseCapXmlFeed(capXmlInput);
+      setCapAlerts(parsed);
+      showToast({
+        title: `Parsed ${parsed.length} CAP 1.2 alert(s)`,
+        tone: 'success',
+      });
+    } catch (err) {
+      setCapAlerts([]);
+      setCapError(err instanceof Error ? err.message : 'Invalid CAP XML.');
+    }
+  };
+
+  const handleLoadCapIntoComposer = (alert: CapParsedAlert) => {
+    setSelectedTemplate('custom_new');
+    setBType(alert.event.slice(0, 100));
+    setBSeverity(mapCapSeverityToBroadcast(alert.severity));
+    setBMessage(
+      [
+        alert.headline !== alert.event ? alert.headline : '',
+        alert.areaDesc ? `Area: ${alert.areaDesc}` : '',
+        alert.instruction || alert.description,
+      ]
+        .filter(Boolean)
+        .join(' — ')
+        .slice(0, 600)
+    );
+    setShowCapModal(false);
+    showToast({ title: 'CAP alert loaded into Broadcast Composer', tone: 'info' });
+  };
+
+  const handlePublishCapDirectly = async (alert: CapParsedAlert) => {
+    const broadcast = capAlertToBroadcast(alert);
+    try {
+      if (isSandbox) {
+        updateSandbox((prev) => ({
+          ...prev,
+          broadcasts: [broadcast, ...prev.broadcasts],
+        }));
+      } else {
+        await setDoc(doc(collection(db, 'broadcasts'), broadcast.id), {
+          ...broadcast,
+          senderId: auth.currentUser?.uid || 'Admin',
+        });
+      }
+      await recordSecurityEvent({
+        action: 'CAP_ALERT_IMPORTED',
+        detail: `Published official CAP 1.2 alert "${alert.event}" (${alert.severity}) from ${alert.sender}.`,
+        severity: broadcast.severity === 'Critical' ? 'critical' : 'warning',
+        isSandbox,
+      });
+      setShowCapModal(false);
+      showToast({ title: `Published CAP Alert: ${alert.event}`, tone: 'success' });
+    } catch (err) {
+      const info = handleFirestoreError(err, OperationType.WRITE, 'broadcasts');
+      showToast({ title: 'CAP publish failed', description: info.friendlyMessage, tone: 'error' });
+    }
+  };
+
   return (
     <div className="max-w-6xl mx-auto py-2 space-y-6">
       <header className="flex flex-wrap items-center justify-between gap-4 border-b border-border pb-4">
@@ -536,7 +634,17 @@ export function AdminView({ systemConfig, userLocation, isSandbox = false }: Adm
               <h2 className="text-base font-display font-bold text-text flex items-center gap-2">
                 <Megaphone className="w-5 h-5 text-accent" /> Emergency Broadcast Composer
               </h2>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCapError(null);
+                    setShowCapModal(true);
+                  }}
+                  className="text-xs text-emerald-600 dark:text-emerald-400 hover:underline inline-flex items-center gap-1 cursor-pointer font-semibold"
+                >
+                  <Globe className="w-3.5 h-3.5" /> Import CAP 1.2
+                </button>
                 {selectedCustomTemplate && (
                   <button
                     type="button"
@@ -1069,6 +1177,117 @@ export function AdminView({ systemConfig, userLocation, isSandbox = false }: Adm
               {isSending ? 'Transmitting...' : 'Dispatch Now'}
             </NeuButton>
           </div>
+        </div>
+      </ModalDialog>
+
+      {/* OASIS CAP 1.2 Agency Alert Import Modal */}
+      <ModalDialog
+        open={showCapModal}
+        onClose={() => setShowCapModal(false)}
+        title="Import Official CAP 1.2 Agency Alert"
+        subtitle="Pull live NOAA/NWS or India NDMA Sachet feeds, or paste XXE-safe CAP XML"
+        icon={<Globe className="w-5 h-5 text-emerald-500" />}
+        maxWidthClass="max-w-2xl"
+      >
+        <div className="space-y-4">
+          <div className="flex flex-wrap gap-2">
+            <NeuButton
+              variant="primary"
+              className="px-3.5 py-2 text-[11px]"
+              disabled={capLoading}
+              onClick={() => handleFetchCapFeed('noaa')}
+            >
+              {capLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Globe className="w-3.5 h-3.5" />}
+              Fetch NOAA / NWS Alerts
+            </NeuButton>
+            <NeuButton
+              variant="neu-flat"
+              className="px-3.5 py-2 text-[11px]"
+              disabled={capLoading}
+              onClick={() => handleFetchCapFeed('ndma')}
+            >
+              {capLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Globe className="w-3.5 h-3.5 text-amber-500" />}
+              Fetch India NDMA Sachet
+            </NeuButton>
+          </div>
+
+          <div className="space-y-2 pt-2 border-t border-border">
+            <label htmlFor="admin-cap-xml" className="block text-[11px] font-mono uppercase text-text-muted">
+              Or Paste Raw OASIS CAP 1.2 XML (Works Offline · XXE Protected)
+            </label>
+            <textarea
+              id="admin-cap-xml"
+              value={capXmlInput}
+              onChange={(e) => setCapXmlInput(e.target.value)}
+              placeholder="<alert><identifier>...</identifier><info><event>Flash Flood Warning</event><severity>Extreme</severity>...</info></alert>"
+              className="glass-input h-28 text-xs font-mono resize-none"
+            />
+            <NeuButton
+              variant="neu-flat"
+              className="px-3 py-1.5 text-[11px]"
+              disabled={!capXmlInput.trim()}
+              onClick={handleParseCapXml}
+            >
+              <Upload className="w-3.5 h-3.5 text-accent" /> Parse CAP XML
+            </NeuButton>
+          </div>
+
+          {capError && (
+            <div role="alert" className="p-3 rounded-xl bg-red-500/10 border border-red-500/35 text-xs text-red-500">
+              {capError}
+            </div>
+          )}
+
+          {capAlerts.length > 0 && (
+            <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1 pt-2 border-t border-border">
+              {capAlerts.map((alert) => (
+                <div
+                  key={alert.id}
+                  className="p-3 rounded-xl border border-border bg-surface-inset/60 space-y-2 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className={`text-[10px] font-mono font-bold uppercase px-2 py-0.5 rounded-full ${
+                          alert.severity === 'Extreme'
+                            ? 'bg-red-600 text-white'
+                            : alert.severity === 'Severe'
+                              ? 'bg-orange-500 text-white'
+                              : alert.severity === 'Moderate'
+                                ? 'bg-amber-500/20 text-amber-600 dark:text-amber-400'
+                                : 'bg-sky-500/20 text-sky-600 dark:text-sky-400'
+                        }`}
+                      >
+                        {alert.severity}
+                      </span>
+                      <span className="font-bold text-text truncate">{alert.event}</span>
+                    </div>
+                    <span className="text-[10px] font-mono text-text-muted">{alert.sender}</span>
+                  </div>
+                  <p className="text-text-muted line-clamp-2">{alert.headline || alert.description}</p>
+                  {alert.areaDesc && (
+                    <p className="text-[10px] font-mono text-text-muted truncate">Area: {alert.areaDesc}</p>
+                  )}
+                  <div className="flex gap-2 pt-1">
+                    <NeuButton
+                      variant="neu-flat"
+                      className="px-2.5 py-1 text-[10px]"
+                      onClick={() => handleLoadCapIntoComposer(alert)}
+                    >
+                      Load into Composer
+                    </NeuButton>
+                    <NeuButton
+                      variant="danger"
+                      className="px-2.5 py-1 text-[10px]"
+                      onClick={() => handlePublishCapDirectly(alert)}
+                    >
+                      Publish Broadcast
+                    </NeuButton>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </ModalDialog>
     </div>

@@ -20,6 +20,7 @@ import {
   Stethoscope,
   QrCode,
   ShieldAlert,
+  FileJson,
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import Markdown from 'react-markdown';
@@ -37,6 +38,7 @@ import {
   parseAndVerifyRescuePacket,
   type VerifiedRescuePacket,
 } from '@/src/lib/emergencyPacket';
+import { buildFhirEmergencyBundle, downloadFhirJson } from '@/src/lib/fhirExport';
 import { recordSecurityEvent } from '@/src/lib/auditLog';
 
 interface DoctorViewProps {
@@ -598,15 +600,36 @@ export function DoctorView({
                 <h2 className="text-xs font-mono font-bold uppercase tracking-wider text-text-muted flex items-center gap-1.5">
                   <ShieldCheck className="w-4 h-4 text-accent" /> AI Clinical Reasoning
                 </h2>
-                <NeuButton
-                  variant="neu-flat"
-                  className="px-3 py-1.5 text-[11px]"
-                  onClick={handleGenerateBrief}
-                  disabled={generatingBrief}
-                >
-                  {generatingBrief ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5 text-accent" />}
-                  Generate SBAR Handover
-                </NeuButton>
+                <div className="flex flex-wrap items-center gap-2">
+                  <NeuButton
+                    variant="neu-flat"
+                    className="px-3 py-1.5 text-[11px]"
+                    onClick={() => {
+                      const bundle = buildFhirEmergencyBundle(selectedPatient);
+                      downloadFhirJson(
+                        `citadel-fhir-${selectedPatient.id.slice(0, 8)}.json`,
+                        bundle
+                      );
+                      showToast({
+                        title: 'Exported HL7 FHIR R4 Bundle',
+                        description: `${bundle.total} clinical resource(s) ready for EHR intake.`,
+                        tone: 'success',
+                      });
+                    }}
+                  >
+                    <FileJson className="w-3.5 h-3.5 text-emerald-500" />
+                    Export HL7 FHIR R4
+                  </NeuButton>
+                  <NeuButton
+                    variant="neu-flat"
+                    className="px-3 py-1.5 text-[11px]"
+                    onClick={handleGenerateBrief}
+                    disabled={generatingBrief}
+                  >
+                    {generatingBrief ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5 text-accent" />}
+                    Generate SBAR Handover
+                  </NeuButton>
+                </div>
               </div>
               <div className="prose prose-sm dark:prose-invert max-w-none text-text leading-relaxed">
                 <Markdown>{selectedPatient.reasoning}</Markdown>

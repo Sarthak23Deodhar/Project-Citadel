@@ -4,7 +4,7 @@ import type {
   PatientRecord,
   TriageStrictness,
 } from '../types';
-import { auth } from '../lib/firebase';
+import { auth, getOptionalAppCheckToken } from '../lib/firebase';
 import { getLanguageSpec, getPreferredLanguage } from '../lib/firstAidManual';
 import {
   evaluateProtocolTriage,
@@ -123,6 +123,14 @@ async function getOptionalAuthHeaders(): Promise<Record<string, string>> {
     }
   } catch {
     // gracefully omit token if offline / unavailable
+  }
+  try {
+    const appCheckToken = await getOptionalAppCheckToken();
+    if (appCheckToken) {
+      headers['X-Firebase-AppCheck'] = appCheckToken;
+    }
+  } catch {
+    // gracefully omit App Check token if offline / unavailable
   }
   return headers;
 }

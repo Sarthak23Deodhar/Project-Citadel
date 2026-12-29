@@ -27,6 +27,7 @@ import { showToast } from '../lib/toast';
 import { MapView } from './MapView';
 import { buildDefaultMapAssets, subscribeSandbox, updateSandbox } from '../lib/localDemoStore';
 import { formatRelativeTime } from '../lib/geo';
+import { buildFhirBatchBundle, downloadFhirJson } from '../lib/fhirExport';
 import type { EmergencyBroadcast, MapAsset, OperationLogEntry, PatientRecord } from '../types';
 
 interface NGOViewProps {
@@ -419,6 +420,19 @@ export function NGOView({
     showToast({ title: 'Exported GeoJSON Layer', description: `${features.length} map feature(s) exported.`, tone: 'success' });
   };
 
+  const handleExportFhirBatch = () => {
+    const bundle = buildFhirBatchBundle(patients);
+    downloadFhirJson(
+      `citadel-fhir-batch-${new Date().toISOString().slice(0, 10)}.json`,
+      bundle
+    );
+    showToast({
+      title: 'Exported HL7 FHIR R4 Batch',
+      description: `${patients.length} case(s) / ${bundle.total} FHIR resource(s) exported.`,
+      tone: 'success',
+    });
+  };
+
   const getResourceStatus = (level: number) => {
     if (level < 25) return { text: 'Critical', color: 'text-red-500', bg: 'bg-red-500' };
     if (level < 70) return { text: 'Moderate', color: 'text-amber-500', bg: 'bg-amber-500' };
@@ -474,6 +488,9 @@ export function NGOView({
           </NeuButton>
           <NeuButton variant="neu-flat" className="px-3 py-2 text-[11px]" onClick={handleExportGeoJson}>
             <Download className="w-3.5 h-3.5" /> GeoJSON
+          </NeuButton>
+          <NeuButton variant="neu-flat" className="px-3 py-2 text-[11px]" onClick={handleExportFhirBatch}>
+            <Download className="w-3.5 h-3.5 text-emerald-500" /> FHIR R4
           </NeuButton>
           <NeuButton variant="primary" className="px-3.5 py-2 text-[11px]" onClick={() => setShowBroadcastModal(true)}>
             <Radio className="w-3.5 h-3.5" /> Broadcast

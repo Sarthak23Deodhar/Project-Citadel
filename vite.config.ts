@@ -14,6 +14,13 @@ function readRawBody(req: IncomingMessage): Promise<string> {
   });
 }
 
+const LOCAL_API_ROUTES: Record<string, string> = {
+  '/api/triage': '/api/triage.ts',
+  '/api/chat': '/api/chat.ts',
+  '/api/sms-webhook': '/api/sms-webhook.ts',
+  '/api/cap-feed': '/api/cap-feed.ts',
+};
+
 function citadelLocalApiPlugin(mode: string): Plugin {
   return {
     name: 'citadel-local-api',
@@ -24,14 +31,14 @@ function citadelLocalApiPlugin(mode: string): Plugin {
       }
 
       server.middlewares.use(async (req: IncomingMessage, res: ServerResponse, next) => {
-        const url = req.url?.split('?')[0];
-        if (url !== '/api/triage' && url !== '/api/chat') {
+        const pathOnly = req.url?.split('?')[0] || '';
+        const modulePath = LOCAL_API_ROUTES[pathOnly];
+        if (!modulePath) {
           return next();
         }
 
         try {
           const rawBody = await readRawBody(req);
-          const modulePath = url === '/api/triage' ? '/api/triage.ts' : '/api/chat.ts';
           const mod = await server.ssrLoadModule(modulePath);
           const handler = mod.default;
 
@@ -52,11 +59,18 @@ function citadelLocalApiPlugin(mode: string): Plugin {
               }
               res.end(JSON.stringify(payload));
             },
+            send(body: string) {
+              if (!res.headersSent) {
+                res.statusCode = statusCode;
+              }
+              res.end(body);
+            },
           };
 
           await handler(
             {
               method: req.method,
+              url: req.url,
               body: rawBody,
               headers: req.headers,
               socket: req.socket,

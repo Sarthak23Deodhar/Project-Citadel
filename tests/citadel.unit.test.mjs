@@ -1,6 +1,6 @@
 import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { createSign, generateKeyPairSync } from 'node:crypto';
+import { createHmac, createSign, generateKeyPairSync } from 'node:crypto';
 import {
   evaluateProtocolTriage,
   parseTriageJsonOutput,
@@ -22,18 +22,32 @@ import {
   packetToPatientRecord,
 } from '../src/lib/emergencyPacket.ts';
 import {
+  buildFhirEmergencyBundle,
+  buildFhirBatchBundle,
+} from '../src/lib/fhirExport.ts';
+import {
+  parseCapXmlFeed,
+  parseNoaaGeoJsonAlerts,
+  capAlertToBroadcast,
+} from '../src/lib/capProtocol.ts';
+import {
+  checkRateLimit,
   clearRateLimitBuckets,
   sanitizeUntrustedText,
+  verifyAppCheckHeader,
   verifyFirebaseBearerAuth,
 } from '../api/_shared.ts';
 import triageHandler from '../api/triage.ts';
 import chatHandler from '../api/chat.ts';
+import smsWebhookHandler from '../api/sms-webhook.ts';
+import capFeedHandler, { isAllowedCapUrl } from '../api/cap-feed.ts';
 
 function createMockRes() {
   const res = {
     statusCode: 200,
     headers: {},
     body: null,
+    rawBody: '',
     status(code) {
       res.statusCode = code;
       return res;
@@ -43,6 +57,9 @@ function createMockRes() {
     },
     json(payload) {
       res.body = payload;
+    },
+    send(payload) {
+      res.rawBody = payload;
     },
   };
   return res;
@@ -301,5 +318,284 @@ describe('Cybersecurity: Prompt-Injection Defense, RS256 JWT Auth & API Hardenin
       lastStatus = res.statusCode;
     }
     assert.equal(lastStatus, 429);
+  });
+
+  it('supports distributed Upstash Redis rate limiting and fails over cleanly to memory', async () => {
+    process.env.UPSTASH_REDIS_REST_URL = 'https://redis.example.com';
+    process.env.UPSTASH_REDIS_REST_TOKEN = 'test-redis-token';
+
+    let hits = 0;
+    const mockRedisFetch = async () => {
+      hits += 1;
+      return {
+        ok: true,
+        async json() {
+          return [{ result: hits }, { result: 1 }, { result: 45_000 }];
+        },
+      };
+    };
+
+    const r1 = await checkRateLimit({ headers: { 'x-forwarded-for': '198.51.100.1' } }, 'triage', 2, 60_000, mockRedisFetch);
+    const r2 = await checkRateLimit({ headers: { 'x-forwarded-for': '198.51.100.1' } }, 'triage', 2, 60_000, mockRedisFetch);
+    const r3 = await checkRateLimit({ headers: { 'x-forwarded-for': '198.51.100.1' } }, 'triage', 2, 60_000, mockRedisFetch);
+
+    assert.equal(r1.backend, 'redis');
+    assert.equal(r1.allowed, true);
+    assert.equal(r2.allowed, true);
+    assert.equal(r3.allowed, false);
+    assert.equal(r3.retryAfterSec, 45);
+
+    const failingFetch = async () => {
+      throw new Error('Redis offline');
+    };
+    const fallback = await checkRateLimit({ headers: { 'x-forwarded-for': '198.51.100.2' } }, 'triage', 2, 60_000, failingFetch);
+    assert.equal(fallback.backend, 'memory');
+    assert.equal(fallback.allowed, true);
+
+    delete process.env.UPSTASH_REDIS_REST_URL;
+    delete process.env.UPSTASH_REDIS_REST_TOKEN;
+  });
+
+  it('verifies Firebase App Check RS256 JWKS tokens and blocks missing/forged tokens', async () => {
+    process.env.FIREBASE_PROJECT_NUMBER = '384807183700';
+    process.env.REQUIRE_FIREBASE_APPCHECK = 'true';
+
+    const missing = await verifyAppCheckHeader({ headers: {} });
+    assert.equal(missing.authorized, false);
+    assert.equal(missing.statusCode, 401);
+
+    const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const pubJwk = { ...publicKey.export({ format: 'jwk' }), kid: 'appcheck-kid-1' };
+    const mockJwks = async () => [pubJwk];
+
+    const signAppCheck = (payloadObj) => {
+      const h = toBase64Url(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: 'appcheck-kid-1' }));
+      const p = toBase64Url(JSON.stringify(payloadObj));
+      const signer = createSign('RSA-SHA256');
+      signer.update(`${h}.${p}`);
+      signer.end();
+      return `${h}.${p}.${toBase64Url(signer.sign(privateKey))}`;
+    };
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const valid = signAppCheck({
+      iss: 'https://firebaseappcheck.googleapis.com/384807183700',
+      aud: ['projects/384807183700'],
+      sub: '1:384807183700:web:citadel',
+      iat: nowSec - 5,
+      exp: nowSec + 1800,
+    });
+
+    const ok = await verifyAppCheckHeader({ headers: { 'x-firebase-appcheck': valid } }, mockJwks);
+    assert.equal(ok.authorized, true);
+    assert.equal(ok.appId, '1:384807183700:web:citadel');
+
+    const badSig = await verifyAppCheckHeader(
+      { headers: { 'x-firebase-appcheck': `${valid.slice(0, -4)}ZZZZ` } },
+      mockJwks
+    );
+    assert.equal(badSig.authorized, false);
+
+    delete process.env.REQUIRE_FIREBASE_APPCHECK;
+    delete process.env.FIREBASE_PROJECT_NUMBER;
+  });
+});
+
+describe('External Ops: 2G SMS/LoRa Webhook, OASIS CAP 1.2 & HL7 FHIR R4', () => {
+  beforeEach(() => {
+    clearRateLimitBuckets();
+    delete process.env.TWILIO_AUTH_TOKEN;
+    delete process.env.SMS_WEBHOOK_SECRET;
+    delete process.env.SMS_WEBHOOK_URL;
+    delete process.env.CAP_ALLOWED_HOSTS;
+  });
+
+  it('verifies Twilio HMAC-SHA1 signature and ingests signed CITADEL1 packets & plain-text SMS', async () => {
+    const authToken = 'twilio-test-secret-token';
+    process.env.TWILIO_AUTH_TOKEN = authToken;
+    process.env.SMS_WEBHOOK_URL = 'https://citadel.example/api/sms-webhook';
+
+    const record = {
+      id: 'sms_pkt_1',
+      symptoms: 'Severe chest pain and sweating',
+      esiScore: 2,
+      specialty: 'Cardiology Emergency',
+      reasoning: 'High-risk chest pain',
+      timestamp: 1735430000000,
+      location: { lat: 18.5204, lng: 73.8567 },
+      status: 'Critical',
+    };
+    const packet = await createSignedRescuePacket(record, { role: 'Citizen', verified: false, bloodType: 'B+' });
+
+    const params = { Body: packet.smsBody, From: '+919820000001' };
+    const sortedData =
+      process.env.SMS_WEBHOOK_URL +
+      Object.keys(params)
+        .sort()
+        .map((k) => `${k}${params[k]}`)
+        .join('');
+    const validSig = createHmac('sha1', authToken).update(sortedData, 'utf8').digest('base64');
+    const formBody = new URLSearchParams(params).toString();
+
+    // Forged signature rejected with 403
+    const forgedRes = createMockRes();
+    await smsWebhookHandler(
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          'x-twilio-signature': 'forged-sig',
+        },
+        body: formBody,
+      },
+      forgedRes
+    );
+    assert.equal(forgedRes.statusCode, 403);
+
+    // Valid signed packet returns TwiML confirmation
+    const validRes = createMockRes();
+    await smsWebhookHandler(
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          'x-twilio-signature': validSig,
+        },
+        body: formBody,
+      },
+      validRes
+    );
+    assert.equal(validRes.statusCode, 200);
+    assert.match(validRes.rawBody, /<Response><Message>Citadel SOS Logged: ESI-2/);
+
+    // Tampered CITADEL1 packet rejected with 422 (JSON Meshtastic mode)
+    const rawB64 = packet.code.slice('CITADEL1:'.length);
+    const decoded = JSON.parse(Buffer.from(rawB64.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'));
+    decoded.p.esi = 5;
+    const tampered = `CITADEL1:${toBase64Url(JSON.stringify(decoded))}`;
+    const tamperedRes = createMockRes();
+    await smsWebhookHandler(
+      { method: 'POST', headers: { 'content-type': 'application/json' }, body: { body: tampered, from: 'mesh-node-4' } },
+      tamperedRes
+    );
+    assert.equal(tamperedRes.statusCode, 422);
+
+    // Plain-text feature phone SMS fallback triaged via Offline ESI Protocol
+    const plainRes = createMockRes();
+    await smsWebhookHandler(
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: { body: 'Person not breathing and unresponsive after flood collapse', from: '+919820000002' },
+      },
+      plainRes
+    );
+    assert.equal(plainRes.statusCode, 200);
+    assert.equal(plainRes.body.mode, 'plaintext-sms');
+    assert.equal(plainRes.body.record.esiScore, 1);
+  });
+
+  it('parses OASIS CAP 1.2 XML, rejects XXE attacks, and enforces SSRF allowlist', async () => {
+    const capXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <alert xmlns="urn:oasis:names:tc:emergency:cap:1.2">
+        <identifier>CAP-NDMA-2026-01</identifier>
+        <sender>sachet.ndma.gov.in</sender>
+        <sent>2026-12-29T07:00:00+05:30</sent>
+        <info>
+          <event>Flash Flood Warning</event>
+          <severity>Extreme</severity>
+          <headline>Severe river flooding in Sector 2</headline>
+          <description>Water levels rising rapidly.</description>
+          <instruction>Move immediately to higher ground.</instruction>
+          <area>
+            <areaDesc>Pune District Sector 2</areaDesc>
+            <circle>18.5204,73.8567 5.0</circle>
+          </area>
+        </info>
+      </alert>`;
+
+    const parsed = parseCapXmlFeed(capXml);
+    assert.equal(parsed.length, 1);
+    assert.equal(parsed[0].severity, 'Extreme');
+    assert.deepEqual(parsed[0].location, { lat: 18.5204, lng: 73.8567 });
+    const broadcast = capAlertToBroadcast(parsed[0]);
+    assert.equal(broadcast.severity, 'Critical');
+
+    // NOAA GeoJSON mapping check
+    const noaaAlerts = parseNoaaGeoJsonAlerts({
+      features: [
+        {
+          id: 'urn:noaa:1',
+          geometry: { type: 'Polygon', coordinates: [[[-74.0, 40.7], [-73.9, 40.7], [-74.0, 40.7]]] },
+          properties: { event: 'Severe Thunderstorm Warning', severity: 'Severe', headline: 'Seek shelter' },
+        },
+      ],
+    });
+    assert.equal(noaaAlerts[0].severity, 'Severe');
+    assert.deepEqual(noaaAlerts[0].location, { lat: 40.7, lng: -74.0 });
+
+    // XXE attack rejected
+    assert.throws(() =>
+      parseCapXmlFeed('<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><alert>&xxe;</alert>')
+    );
+
+    // SSRF allowlist rejects metadata IP, localhost, http, and unapproved domains
+    assert.equal(isAllowedCapUrl('http://169.254.169.254/latest/meta-data/').ok, false);
+    assert.equal(isAllowedCapUrl('http://localhost:3000/secret').ok, false);
+    assert.equal(isAllowedCapUrl('https://evil.example.com/cap.xml').ok, false);
+    assert.equal(isAllowedCapUrl('https://api.weather.gov/alerts/active?limit=8').ok, true);
+
+    const ssrfRes = createMockRes();
+    await capFeedHandler(
+      { method: 'GET', url: '/api/cap-feed?source=custom&url=http://169.254.169.254/latest/meta-data/' },
+      ssrfRes
+    );
+    assert.equal(ssrfRes.statusCode, 403);
+
+    const xxeRes = createMockRes();
+    await capFeedHandler(
+      { method: 'POST', body: { xml: '<!DOCTYPE alert SYSTEM "http://evil"><alert></alert>' } },
+      xxeRes
+    );
+    assert.equal(xxeRes.statusCode, 400);
+  });
+
+  it('exports valid HL7 FHIR R4 Emergency Bundles with LOINC 56839-4 ESI Observation', () => {
+    const patient = {
+      id: 'cit_fhir_42',
+      symptoms: 'Compound leg fracture from debris',
+      esiScore: 2,
+      specialty: 'Orthopedic Trauma',
+      reasoning: 'Severe extremity trauma requiring immediate splinting.',
+      firstAidGuidance: ['Immobilize limb in place', 'Apply cold pack wrapped in cloth'],
+      timestamp: 1735430000000,
+      location: { lat: 18.5204, lng: 73.8567 },
+      status: 'En Route',
+      assignedResponderId: 'med_unit_04',
+      eta: '5 mins',
+    };
+    const bundle = buildFhirEmergencyBundle(patient, {
+      role: 'Citizen',
+      verified: false,
+      fullName: 'Riya Patel',
+      bloodType: 'O+',
+      allergies: 'Latex',
+    });
+
+    assert.equal(bundle.resourceType, 'Bundle');
+    assert.equal(bundle.type, 'collection');
+    const types = bundle.entry.map((e) => e.resource.resourceType);
+    assert.ok(types.includes('Patient'));
+    assert.ok(types.includes('Location'));
+    assert.ok(types.includes('Observation'));
+    assert.ok(types.includes('Condition'));
+    assert.ok(types.includes('CarePlan'));
+
+    const obs = bundle.entry.find((e) => e.resource.resourceType === 'Observation').resource;
+    assert.equal(obs.code.coding[0].code, '56839-4');
+    assert.equal(obs.valueInteger, 2);
+
+    const batch = buildFhirBatchBundle([patient, { ...patient, id: 'cit_fhir_43', esiScore: 4 }]);
+    assert.equal(batch.entry.filter((e) => e.resource.resourceType === 'Patient').length, 2);
   });
 });

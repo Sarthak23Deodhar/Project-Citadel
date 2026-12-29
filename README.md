@@ -136,14 +136,49 @@ Browser (React 19 PWA + Workbox Cache + Offline Sandbox)
 
 ---
 
+## Production External Ops & Interoperability (Built-In)
+
+All four enterprise deployment & interoperability integrations are implemented directly in the repo:
+
+1. **Firebase App Check + Strict RS256 Auth (`src/lib/firebase.ts`, `api/_shared.ts`)**
+   - Client initializes `ReCaptchaV3Provider` App Check when `VITE_FIREBASE_APPCHECK_SITE_KEY` is set and attaches `X-Firebase-AppCheck` alongside `Authorization: Bearer <ID_TOKEN>` on every cloud AI call.
+   - Server verifies both **Firebase Auth RS256 JWTs** and **Firebase App Check RS256 JWKS tokens** using zero-dependency `node:crypto`. Enable strict enforcement in prod with `REQUIRE_FIREBASE_AUTH=true` and `REQUIRE_FIREBASE_APPCHECK=true`.
+   - `vercel.json` CSP explicitly allowlists Google/reCAPTCHA App Check domains so enabling App Check never trips Content-Security-Policy.
+2. **Distributed Rate Limiting — Upstash Redis / Vercel KV (`api/_shared.ts`)**
+   - `checkRateLimit()` executes atomic Redis `/pipeline` (`INCR` + `PEXPIRE ... NX` + `PTTL`) across serverless cold starts when `UPSTASH_REDIS_REST_URL` + `UPSTASH_REDIS_REST_TOKEN` (or `KV_REST_API_URL` + `KV_REST_API_TOKEN`) are configured.
+   - Fails over seamlessly to in-memory sliding-window buckets in local dev or if Redis is unreachable; exposes `X-RateLimit-Backend: redis | memory`.
+3. **2G SMS (Twilio) & Meshtastic LoRa Webhook Bridge (`api/sms-webhook.ts`)**
+   - Accepts Twilio `application/x-www-form-urlencoded` (verified via **HMAC-SHA1 `X-Twilio-Signature`** + returns valid **TwiML** confirmation) and Meshtastic/LoRa JSON (`x-citadel-webhook-secret`).
+   - Automatically verifies embedded `CITADEL1:...` signed rescue packets (rejecting tampered payloads with `422`) and falls back to the deterministic **Offline ESI Protocol** for plain-text feature-phone SMS.
+   - Optionally writes verified records straight into Firestore via REST when `FIREBASE_REST_BEARER_TOKEN` is supplied.
+4. **OASIS CAP 1.2 Agency Alerts & HL7 FHIR R4 EHR Export (`api/cap-feed.ts`, `src/lib/capProtocol.ts`, `src/lib/fhirExport.ts`)**
+   - **CAP 1.2 Bridge** pulls live **NOAA / NWS** GeoJSON alerts (`?source=noaa`) or **India NDMA Sachet** feeds (`?source=ndma`), or parses pasted raw CAP 1.2 XML offline inside **AdminView → Import CAP 1.2**. Protected by **XXE rejection** (`<!DOCTYPE` / `<!ENTITY`) and a strict **HTTPS SSRF domain allowlist** (`CAP_ALLOWED_HOSTS`).
+   - **HL7 FHIR R4 Export** generates compliant FHIR R4 `Bundle` JSON (`Patient`, `Location`, `Observation` with **LOINC `56839-4`**, `Condition`, `CarePlan`) from **DoctorView** (single patient) and **NGOView** (batch incidents) for direct hospital EHR intake.
+
+### Production Environment Variables
+
+| Variable | Scope | Purpose |
+|---|---|---|
+| `GEMINI_API_KEY` | Server | Google Gemini Interactions API key (never prefix with `VITE_`) |
+| `REQUIRE_FIREBASE_AUTH` | Server | Set `"true"` in prod to require verified Firebase ID tokens |
+| `VITE_FIREBASE_APPCHECK_SITE_KEY` | Client | reCAPTCHA v3 site key to activate Firebase App Check |
+| `REQUIRE_FIREBASE_APPCHECK` | Server | Set `"true"` in prod to require `X-Firebase-AppCheck` JWKS tokens |
+| `UPSTASH_REDIS_REST_URL` / `_TOKEN` | Server | Distributed rate limiting (or `KV_REST_API_URL` / `_TOKEN`) |
+| `TWILIO_AUTH_TOKEN` | Server | HMAC-SHA1 verification for Twilio SMS webhooks |
+| `SMS_WEBHOOK_SECRET` | Server | Shared secret for Meshtastic / LoRa JSON webhook gateways |
+| `CAP_ALLOWED_HOSTS` | Server | Optional extra HTTPS CAP agency hostnames (comma-separated) |
+
+---
+
 ## Deployment & Owner Actions
 
-1. **Vercel environment variable**: Set `GEMINI_API_KEY` (without `VITE_` prefix) in Vercel Project Settings → Environment Variables and redeploy.
+1. **Vercel environment variables**: Copy the server keys from `.env.example` into Vercel Project Settings → Environment Variables (`GEMINI_API_KEY`, `REQUIRE_FIREBASE_AUTH=true`, `REQUIRE_FIREBASE_APPCHECK=true`, `UPSTASH_REDIS_REST_URL`/`_TOKEN`, `TWILIO_AUTH_TOKEN` / `SMS_WEBHOOK_SECRET`) and redeploy.
 2. **Deploy Firestore security rules**:
    ```bash
    firebase deploy --only firestore:rules
    ```
-3. **Grant the initial Admin custom claim**:
+3. **Configure Twilio SMS Webhook (Optional)**: Point your Twilio phone number's inbound SMS webhook (`POST`) to `https://<your-domain>/api/sms-webhook`.
+4. **Grant the initial Admin custom claim**:
    ```powershell
    npm.cmd --prefix "$env:TEMP\citadel-admin" install firebase-admin
    $env:NODE_PATH="$env:TEMP\citadel-admin\node_modules"

@@ -4,6 +4,7 @@ import {
   checkRateLimit,
   parseJsonBody,
   sanitizeUntrustedText,
+  verifyAppCheckHeader,
   verifyFirebaseBearerAuth,
   type ApiRequest,
   type ApiResponse,
@@ -51,7 +52,8 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
-  const rate = checkRateLimit(req, 'chat', 40, 60_000);
+  const rate = await checkRateLimit(req, 'chat', 40, 60_000);
+  res.setHeader('X-RateLimit-Backend', rate.backend);
   if (!rate.allowed) {
     res.setHeader('Retry-After', String(rate.retryAfterSec));
     return res.status(429).json({ error: 'Too many chat requests. Please wait a moment.' });
@@ -60,6 +62,11 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
   const authCheck = await verifyFirebaseBearerAuth(req);
   if (!authCheck.authorized) {
     return res.status(authCheck.statusCode || 401).json({ error: authCheck.error || 'Unauthorized' });
+  }
+
+  const appCheck = await verifyAppCheckHeader(req);
+  if (!appCheck.authorized) {
+    return res.status(appCheck.statusCode || 401).json({ error: appCheck.error || 'Unauthorized' });
   }
 
   const apiKey = process.env.GEMINI_API_KEY;
